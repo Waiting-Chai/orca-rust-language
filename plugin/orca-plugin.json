@@ -1,0 +1,73 @@
+{
+  "manifestVersion": 2,
+  "id": "rust-language",
+  "name": "Rust Language",
+  "version": "0.2.0",
+  "description": "Rust completion, diagnostics, navigation and refactoring powered by rust-analyzer. Requires the Orca Rust editor bridge.",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "dist/worker.mjs",
+  "contributes": {
+    "commands": [
+      {
+        "id": "rust.language.query",
+        "title": "Rust: 语言服务请求",
+        "when": "workspace"
+      },
+      {
+        "id": "rust.language.restart",
+        "title": "Rust: 重启语言服务",
+        "when": "global"
+      }
+    ],
+    "settings": [
+      {
+        "key": "serverPath",
+        "title": "rust-analyzer 路径",
+        "description": "留空使用当前用户的 rustup 安装。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "checkOnSave",
+        "title": "保存时 Cargo 检查",
+        "description": "只读项目始终禁用；Cargo 使用项目外缓存和 locked/offline 模式。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "buildScripts",
+        "title": "分析 build.rs 生成代码",
+        "description": "只读项目始终禁用；Cargo 使用项目外缓存和 locked/offline 模式。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "procMacro",
+        "title": "分析过程宏",
+        "description": "只读项目始终禁用；Cargo 使用项目外缓存和 locked/offline 模式。",
+        "type": "boolean",
+        "default": true
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "rust",
+        "text": "Rust · 待查询",
+        "icon": "code",
+        "command": "rust.language.restart"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ]
+}
