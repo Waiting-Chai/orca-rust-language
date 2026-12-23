@@ -81,6 +81,15 @@ test('live diagnostics distinguish unsaved syntax errors, lint warnings and save
     await query('save', { text: warning })
     const saved = await until(warning, d => unused(d) && d.source === 'rustc')
     assert.equal(saved.filter(unused).length, 1)
+    const bad = 'fn main() { let _: i32 = "bad"; }\n'
+    await writeFile(filePath, bad)
+    await query('save', { text: bad })
+    await until(bad, d => d.source === 'rustc' && d.code === 'E0308')
+    // Wait for a fresh analysis so we catch compiler results republished after didChange.
+    const draft = original + '\n'.repeat(31) + 'mut mut\n'
+    const updated = await until(draft, d => d.code === 'syntax-error' && d.range.start.line === 32)
+    assert.ok(!updated.some(d => d.code === 'E0308'), JSON.stringify(updated))
+    assert.equal(await readFile(filePath, 'utf8'), bad)
     assert.deepEqual((await query('diagnostics')).items, [])
     assert.deepEqual(await commands.get('rust.language.query')({ ...args, readOnly: undefined, method: 'close' }), { closed: true })
   } finally {

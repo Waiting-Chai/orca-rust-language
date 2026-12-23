@@ -1,6 +1,6 @@
 import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { access, mkdir, realpath } from 'node:fs/promises'
+import { access, mkdir, readFile, realpath, stat } from 'node:fs/promises'
 import { watch } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
@@ -71,18 +71,27 @@ export class RustService {
         return { closed: true }
       }
       if (!old) {
-        session.documents.set(uri, { text, version: 1 })
+        // The first request can already contain an unsaved editor draft.
+        const info = await stat(file)
+        const savedText = info.isFile() && info.size <= 4 * 1024 * 1024
+          ? await readFile(file, 'utf8').catch(() => null)
+          : null
+        session.documents.set(uri, { text, savedText, version: 1 })
         session.diagnostics.delete(uri)
         await session.connection.sendNotification('textDocument/didOpen', { textDocument: { uri, languageId: 'rust', version: 1, text } })
       } else if (old.text !== text) {
         const version = old.version + 1
-        session.documents.set(uri, { text, version })
+        session.documents.set(uri, { text, savedText: old.savedText, version })
         session.diagnostics.delete(uri)
         // 全文替换是 LSP 的有效增量，避免重复维护 UTF-16 编辑区间。
         await session.connection.sendNotification('textDocument/didChange', { textDocument: { uri, version }, contentChanges: [{ text }] })
       }
       if (method === 'sync') return { synced: true }
-      if (method === 'save') { await session.connection.sendNotification('textDocument/didSave', { textDocument: { uri } }); return { saved: true } }
+      if (method === 'save') {
+        session.documents.get(uri).savedText = text
+        await session.connection.sendNotification('textDocument/didSave', { textDocument: { uri } })
+        return { saved: true }
+      }
       if (method === 'capabilities') return session.capabilities
       if (method === 'diagnostics') return session.diagnostics.get(uri) ?? { items: [], version: session.documents.get(uri).version }
       if (!session.isIndexed) return { pending: true, message: 'Rust 正在建立索引，请稍后重试' }
@@ -198,10 +207,14 @@ export class RustService {
     connection.onNotification('textDocument/publishDiagnostics', params => {
       const document = session.documents.get(params.uri)
       if (!document || (params.version != null && params.version !== document.version)) return
-      // rustc can report the same lint after save. Keep its detailed message and hints.
+      // rust-analyzer can republish the last Cargo check under the new editor version.
+      // Drop disk-only results before deduplication so live lints still show on drafts.
+      const diagnostics = document.text === document.savedText
+        ? params.diagnostics
+        : params.diagnostics.filter(d => d.source !== 'rustc')
       const key = item => JSON.stringify([item.code, item.severity, item.range])
-      const compiled = new Set(params.diagnostics.filter(d => d.source === 'rustc' && d.code).map(key))
-      const items = params.diagnostics.filter(d => d.source !== 'rust-analyzer' || !compiled.has(key(d)))
+      const compiled = new Set(diagnostics.filter(d => d.source === 'rustc' && d.code).map(key))
+      const items = diagnostics.filter(d => d.source !== 'rust-analyzer' || !compiled.has(key(d)))
       session.diagnostics.set(params.uri, { items, version: document.version })
     })
     connection.onNotification(() => {})
