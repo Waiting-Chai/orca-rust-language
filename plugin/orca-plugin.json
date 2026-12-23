@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "rust-language",
   "name": "Rust Language",
-  "version": "0.2.0",
-  "description": "Rust completion, diagnostics, navigation and refactoring powered by rust-analyzer. Requires the Orca Rust editor bridge.",
+  "version": "0.3.0",
+  "description": "Rust completion, diagnostics, navigation and refactoring with rust-analyzer. Requires a host with the language provider bridge.",
   "engines": {
     "orca": ">=1.4.300"
   },
@@ -12,6 +12,11 @@
   "main": "dist/worker.mjs",
   "contributes": {
     "commands": [
+      {
+        "id": "orca.language.v1.rust",
+        "title": "Rust: Language provider v1",
+        "when": "workspace"
+      },
       {
         "id": "rust.language.query",
         "title": "Rust: 语言服务请求",
@@ -69,5 +74,6 @@
     {
       "kind": "settings:own"
     }
-  ]
+  ],
+  "repository": "https://github.com/Waiting-Chai/rust-syntax"
 }

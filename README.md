@@ -1,89 +1,82 @@
-# Orca Rust Language
+# rust-syntax
 
 **English** · [简体中文](README.zh-CN.md)
 
-Use [rust-analyzer](https://github.com/rust-lang/rust-analyzer) in Orca’s built-in Monaco editor. Jump between files, explore callers, complete code and apply refactorings without leaving the editor.
+Rust code intelligence for Orca’s built-in Monaco editor, powered by a local [rust-analyzer](https://github.com/rust-lang/rust-analyzer). Get diagnostics as you type, jump to definitions and rename symbols across files. Refactorings open as drafts with grouped undo. Review the changes before saving.
 
-**Requires the patched Orca Rust app.** The plugin runs the language server. The [host patch](host-patch/orca-rust-editor.patch) connects it to Monaco. Installing the plugin alone in stock Orca 1.4.304 leaves the editor integration unavailable.
+**A compatible Orca host is required.** The [host patch](host-patch/orca-language-provider.patch) connects Monaco to language plugins. This repository defines the v1 interface. Stock Orca 1.4.318 cannot display these diagnostics by loading the plugin alone. The plugin retains the `rust.language.query` command for the earlier Orca Rust host.
 
-## Start using it
+## Try it
 
-Already have Orca Rust with the plugin installed? Open a local Cargo workspace at the directory containing its root `Cargo.toml`, then open a `.rs` file. The first query starts indexing. Try ⌘-clicking a function call to open its definition, then press **Shift+F12** to find its uses.
+Open a local Cargo workspace at the folder containing the root `Cargo.toml`. Open a Rust source file in the crate and wait for the initial index. In a scratch project, try these lines inside `fn main()`.
 
-| Task | macOS |
+```rust
+let unused_value = 42;
+missing_function();
+```
+
+The unused variable should get a warning and the unresolved call an error. Hover over an underline to see the reason. A syntax error such as `pub dd() {}` at module scope should also appear before saving. Fix it with `pub fn dd() {}`. Saving can add compiler diagnostics from Cargo.
+
+| Action | macOS |
 | --- | --- |
-| Go to definition | ⌘-click or F12 |
-| Find references | Shift+F12 |
-| Inspect a type, signature or documentation | Hover over a symbol |
-| Explore callers and callees | Right-click a function and choose **Rust: 查看调用者** or **Rust: 查看被调用函数** |
-| Search workspace symbols | Right-click → **Rust: Search workspace symbols** |
-| Complete code, including auto-imports | Type or press Control+Space |
-| Apply a quick fix | ⌘+. |
+| Go to definition / find references | ⌘-click or F12 / Shift+F12 |
+| Inspect types and docs | Hover over a symbol |
+| Complete code / apply a quick fix | Control+Space / ⌘+. |
 | Rename across files | F2 |
-| Format a file | Right-click → **Format Document** |
-
-Diagnostics appear inline. Hover over an underline to read the message. Cross-file changes appear as drafts with grouped undo and redo. Review the affected files and save them in Orca.
+| Explore calls or search symbols | Right-click → **Show callers**, **Show callees** or **Search workspace symbols** |
+| Format the file | Right-click → **Format Document** |
 
 ## Install from source
 
-The installer targets **Apple Silicon macOS** and an **Orca 1.4.304** application bundle. You also need Git, Node.js 24, npm, rustup and the macOS command line tools. Building the host requires pnpm 12.18.0 and the [Orca build prerequisites](https://github.com/stablyai/orca/tree/d1d8b6d59254a9260332cbbadcc332f8bac4f5ef). This repository ships source and a patch. Supply the Orca app and Rust toolchain separately.
+Use Git, Node.js 24.16+ in the 24.x line, npm and rustup. The commands below target macOS. Run them from this checkout.
 
 ### 1. Build the plugin
-
-Run these commands from this repository’s root. The build creates `plugin/dist/worker.mjs`.
 
 ```sh
 rustup component add rust-analyzer rust-src rustfmt
 npm ci
-npm run build
+npm run package
 ```
 
-To check the build, run `npm test` with the Rust toolchain installed. The tests use temporary Cargo projects. If the Orca CLI is available, run `orca plugin validate ./plugin --json`.
+The last line prints a new folder under `artifacts/rust-syntax-*`. Keep that folder for installation. It contains the manifest, bundled worker and dependency licenses. To verify the source, run `npm test`. To check the package with the Orca CLI, run `orca plugin validate <folder> --json` with the printed path.
 
-### 2. Prepare the host once
+### 2. Start a compatible host
 
-Skip this step if you already have a compatible patched app. Run the following from the same repository root. Use a fresh sibling directory for the Orca checkout.
+Skip this step if your host already includes the bridge. For a fresh checkout, install pnpm 12.18.0, Bun 1.5.0 and the [Orca build prerequisites](https://github.com/stablyai/orca/blob/aecfd83594b072f93a798908351281e77f2f3d45/docs/development.md). Use an unused sibling directory. The following commands start a separate development profile and leave the installed app intact.
 
 ```sh
-export ORCA_RUST_HOST_SOURCE="$PWD/../orca-rust-host"
-git clone https://github.com/stablyai/orca.git "$ORCA_RUST_HOST_SOURCE"
-git -C "$ORCA_RUST_HOST_SOURCE" checkout --detach d1d8b6d59254a9260332cbbadcc332f8bac4f5ef
-git -C "$ORCA_RUST_HOST_SOURCE" apply --check "$PWD/host-patch/orca-rust-editor.patch"
-git -C "$ORCA_RUST_HOST_SOURCE" apply "$PWD/host-patch/orca-rust-editor.patch"
-pnpm --dir "$ORCA_RUST_HOST_SOURCE" install --frozen-lockfile
-pnpm --dir "$ORCA_RUST_HOST_SOURCE" run build:electron-vite
-node scripts/install-host.cjs
+host="$PWD/../orca-language-host"
+patch="$PWD/host-patch/orca-language-provider.patch"
+git clone https://github.com/stablyai/orca.git "$host"
+git -C "$host" checkout --detach aecfd83594b072f93a798908351281e77f2f3d45
+git -C "$host" apply --check "$patch"
+git -C "$host" apply "$patch"
+cd "$host"
+pnpm install --frozen-lockfile
+pnpm dev --worktree-profile
 ```
 
-The installer reads `/Applications/Orca.app` by default. If you keep version 1.4.304 elsewhere, set `ORCA_RUST_BASE_APP` to that bundle’s full path before running the last command. Other versions are rejected.
+The patch also adds `docs/reference/plugin-language-providers.md` to the host checkout. It describes the `orca.language.v1.<languageId>` command, handshake, request fields and result types.
 
-The installer copies the app, replaces the renderer, and signs the copy locally. It refuses to overwrite an existing destination. The default destination is `~/Applications/Orca Rust.app` and can be changed with `ORCA_RUST_DESTINATION`. Orca Rust uses a separate profile. Disable automatic updates in the copy to keep upstream updates from replacing the patched renderer.
+### 3. Enable Rust Language
 
-### 3. Load the plugin
+In the patched window, go to **Settings → Plugins → Add plugin → From a folder**. Select the folder printed in step 1 and review the requested access. Enable **Rust Language** (plugin ID `rust-language`). Open a local Cargo workspace in this window.
 
-1. Launch `Orca Rust.app`. Open **Settings → Plugins → Add plugin → From a folder…**.
-2. Select the built `plugin/` directory containing `orca-plugin.json`. Review the permissions and enable **Rust Language**.
-3. Open a local Cargo workspace and try the shortcuts above. After rebuilding the plugin, reload it from the folder.
+The trusted worker runs with your account’s privileges and receives unsaved Rust buffers. Only enable it for trusted code. The host needs exactly one approved provider for Rust. Disable competing providers if actions are missing.
 
 ## Settings and troubleshooting
 
-| Plugin setting | Default | Purpose |
+| Setting | Default | Effect |
 | --- | --- | --- |
-| `serverPath` | `~/.cargo/bin/rust-analyzer` | Override with the full path to a compatible executable. |
-| `checkOnSave` | On | Run Cargo checks on save. |
-| `buildScripts` | On | Analyze code generated by build scripts. |
-| `procMacro` | On | Enable procedural macros. |
+| `serverPath` | `~/.cargo/bin/rust-analyzer` | Override with an absolute executable path. |
+| `checkOnSave` | On | Request Cargo checks on save. |
+| `buildScripts` | On | Analyze generated code from build scripts. |
+| `procMacro` | On | Expand procedural macros. |
 
-Open only trusted projects in editable mode. Build scripts and procedural macros can execute project code. Read-only sessions disable all three switches above. Read-only files and dependency previews reject refactoring and formatting.
+- **Only syntax colors** — Check that the patched window is active and the plugin is enabled there. Click **Rust** in the status bar to restart analysis. Start from a file inside the workspace.
+- **Missing dependencies** — Cargo runs with `--locked --offline`. Ensure the lockfile is current and Cargo is available at `~/.cargo/bin/cargo`. Run `cargo fetch --locked` in the trusted project with network access to populate the cache.
+- **Read-only files** — Analysis disables check-on-save, build scripts and procedural macros in read-only sessions. Build scripts and macros can execute project code in editable sessions. The editor blocks edits to read-only files and external dependencies.
 
-- **Indexing or failed query** — Click **Rust** in the status bar to restart. Retry from a workspace file. After switching between read-only and editable sessions, restart the service.
-- **Missing dependencies** — Cargo runs with `--locked --offline`. Ensure `~/.cargo/bin/cargo` exists, the lockfile is current and dependencies are cached. In a trusted project with a lockfile, run `cargo fetch --locked` once with network access.
-- **No editor actions** — Check that you launched the patched app and selected `plugin/` when installing.
+Cargo build output goes to `~/.cache/orca-rust-language`. On macOS the analysis sandbox blocks writes to the workspace. SSH, WSL, nested Cargo roots, run/debug controls and refactorings that create, move or delete files are outside the supported setup.
 
-The analysis process keeps its index in memory and stores Cargo build output under `~/.cache/orca-rust-language`. On macOS, the analysis sandbox blocks writes to the workspace. Orca handles drafts and saves.
-
-## Scope and credits
-
-Designed for local Cargo roots. SSH, WSL and nested Cargo roots are outside the supported setup. Run/debug controls, macro expansion views and refactorings that create, move or delete files are unavailable.
-
-The host patch includes code from [Orca](host-patch/LICENSE.orca). The plugin bundles [vscode-jsonrpc](plugin/licenses/vscode-jsonrpc.txt) with its [third-party notices](plugin/licenses/vscode-jsonrpc-thirdpartynotices.txt). The language server runs as a separate local executable.
+The patch includes code from [Orca](host-patch/LICENSE.orca). The plugin bundles [vscode-jsonrpc](plugin/licenses/vscode-jsonrpc.txt) with its [third-party notices](plugin/licenses/vscode-jsonrpc-thirdpartynotices.txt). Install rust-analyzer separately.

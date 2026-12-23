@@ -1,3 +1,4 @@
+import { commandId, rustProvider } from './language-provider.mjs'
 import { RustService } from './rust-service.mjs'
 
 let settingsSubscription
@@ -19,17 +20,22 @@ export default function activate(orca) {
   }
   settingsSubscription = orca.settings.onDidChange(() => { void restart().catch(error => orca.log(error.message)) })
   orca.commands.register('rust.language.restart', restart)
-  orca.commands.register('rust.language.query', async (input, { signal }) => {
-    if (!input || typeof input.workspaceId !== 'string' || typeof input.windowId !== 'string' || input.windowId.length > 120) throw new Error('Invalid Rust workspace request')
+  const query = async (input, { signal } = {}) => {
+    if (!input || typeof input.workspaceId !== 'string' || !input.workspaceId || typeof input.windowId !== 'string' || !input.windowId || input.windowId.length > 120) throw new Error('Invalid Rust workspace request')
     const { workspaces } = await orca.host.call('workspace.list')
-    const workspace = workspaces.find(x => x.id === input.workspaceId || (x.path === input.workspaceRoot && (x.hostId === 'local' || x.hostId === null)))
-    if (!workspace || (workspace.hostId !== 'local' && workspace.hostId !== null)) throw new Error('Rust analysis currently requires a local Orca workspace')
+    // Orca can expose a stable identity to workers while the renderer uses repo::path.
+    const exact = workspaces.find(x => x.id === input.workspaceId)
+    const aliases = workspaces.filter(x => x.id.startsWith('identity:') &&
+      input.workspaceId.endsWith('::' + x.path) && x.path === input.workspaceRoot &&
+      (x.hostId === 'local' || x.hostId === null))
+    const workspace = exact ?? (aliases.length === 1 ? aliases[0] : undefined)
+    if (!workspace || workspace.path !== input.workspaceRoot || (workspace.hostId !== 'local' && workspace.hostId !== null)) throw new Error('Rust analysis currently requires a local Orca workspace')
     try {
       const current = await ready
       if (input.documents) {
         if (!Array.isArray(input.documents) || input.documents.length > 100) throw new Error('Too many Rust buffers')
         for (const document of input.documents) {
-          try { await current.query({ ...input, ...document, workspaceRoot: workspace.path, method: 'sync' }, signal) }
+          try { await current.query({ ...input, filePath: document.filePath, text: document.text, workspaceRoot: workspace.path, method: 'sync' }, signal) }
           catch (error) { if (error.code !== 'ENOENT') throw error }
         }
       }
@@ -42,8 +48,17 @@ export default function activate(orca) {
       orca.log(`Rust query failed: ${error.message}`)
       throw error
     }
+  }
+  orca.commands.register(commandId, rustProvider(query))
+  orca.commands.register('rust.language.query', (input, context) => {
+    // Older renderers did not include the mode on close.
+    if (input?.method === 'close' && input.readOnly === undefined) {
+      return Promise.all([true, false].map(readOnly => query({ ...input, readOnly }, context)))
+        .then(() => ({ closed: true }))
+    }
+    return query(input, context)
   })
-  orca.panels.handle('rust.status', () => ({ available: true, hostBridge: 'rust.language.query', edits: 'editor-managed', version: '0.2.0' }))
+  orca.panels.handle('rust.status', () => ({ available: true, hostBridge: commandId, legacyBridge: 'rust.language.query', edits: 'editor-managed', version: '0.3.0' }))
   void status('Rust · 待查询')
 }
 

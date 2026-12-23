@@ -1,0 +1,2505 @@
+diff --git a/docs/reference/plugin-language-providers.md b/docs/reference/plugin-language-providers.md
+new file mode 100644
+index 00000000..8706d34b
+--- /dev/null
++++ b/docs/reference/plugin-language-providers.md
+@@ -0,0 +1,65 @@
++# Monaco language providers v1
++
++This extension to the editor uses the existing worker command transport. It applies to local workspaces. A syntax contribution can register highlighting independently of a language provider.
++
++## Registration
++
++A trusted worker needs `workspace:read` and a workspace command named `orca.language.v1.<languageId>`. Use the exact Monaco language ID. For example, include the following in a worker manifest.
++
++```json
++{
++  "execution": "trusted-worker",
++  "capabilities": [{ "kind": "workspace:read" }],
++  "contributes": {
++    "commands": [
++      { "id": "orca.language.v1.python", "title": "Python language tools", "when": "workspace" }
++    ]
++  }
++}
++```
++
++The host looks for one enabled, approved worker. If multiple workers qualify for the same language, none receives buffers. The first call contains only `protocol`, `languageId` and `method: "describe"`. Echo the protocol and language ID to opt in. The optional trigger arrays accept up to 32 single UTF-16 code units each.
++
++```js
++export default function activate(orca) {
++  orca.commands.register('orca.language.v1.python', async (request) => {
++    if (request?.protocol !== 1 || request.languageId !== 'python') return null
++    if (request.method === 'describe') {
++      return {
++        protocol: 1,
++        languageId: 'python',
++        completion: ['.'],
++        signature: ['(', ','],
++        retrigger: [')'],
++        format: []
++      }
++    }
++    if (request.method === 'hover') return { contents: 'Python provider enabled' }
++    if (request.method === 'diagnostics') return { items: [] }
++    return null
++  })
++}
++```
++
++## Document requests
++
++Each call adds `workspaceId` (renderer worktree or folder key), `workspaceRoot`, `windowId`, `filePath`, `readOnly` and `text`. Paths are absolute. Text includes unsaved edits. Some queries include `documents`, an array of other same-session snapshots with `filePath` and `text`. Only send snapshots to the intended local server. Treat arguments as untrusted, verify the workspace against `workspace.list` and check real paths before accessing files. A worker may receive a stable identity instead of the renderer key from `workspace.list`.
++
++Separate sessions by window, workspace, language and access mode. Synchronize text before handling a query. Positions and ranges use zero-based LSP lines and UTF-16 characters. Return JSON-compatible LSP results or `null` for unsupported requests. Return `{ pending: true }` while indexing for a retry. The editor drops responses for changed documents and canceled requests.
++
++| Method                                                                                               | Additional fields or result                                                                                               |
++| ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
++| `sync`, `save`, `close`                                                                              | Open or update the buffer, notify save or release the document. Ignore the empty text on close.                           |
++| `diagnostics`                                                                                        | Return `{ items: Diagnostic[] }` for the current text. The editor polls after edits and saves, then less often when idle. |
++| `capabilities`, `semanticTokens`                                                                     | Return server capabilities including the token legend, or full relative token data.                                       |
++| `hover`, `definition`, `declaration`, `typeDefinition`, `implementation`, `references`, `highlights` | `position`                                                                                                                |
++| `completion`, `signatureHelp`                                                                        | `position`, `context`                                                                                                     |
++| `symbols`, `foldingRanges`, `codeLens`                                                               | Return document symbols, folding ranges or lenses.                                                                        |
++| `workspaceSymbols`, `selectionRanges`, `inlayHints`                                                  | Respectively `search`, `positions`, `range`                                                                               |
++| `prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`                                             | Prepare at `position`, then use `item` for each direction.                                                                |
++| `prepareRename`, `rename`                                                                            | `position`, plus `newName` for rename                                                                                     |
++| `codeActions`                                                                                        | `range`, `context`                                                                                                        |
++| `completionResolve`, `codeActionResolve`, `codeLensResolve`                                          | `item` from the earlier response                                                                                          |
++| `formatting`, `rangeFormatting`, `onTypeFormatting`                                                  | `options`, plus `range` for a selection or `position` and `ch` for typing                                                 |
++
++Return edits to Monaco as text edits on existing same-language workspace files. Never write drafts to disk. External definitions are read-only. File operations and arbitrary server commands are unsupported. The supported lens command is `orca.language.showReferences` with arguments `[uri, position, locations]`. Stop child processes and release resources on worker deactivation.
+diff --git a/src/renderer/src/components/editor/monaco/monaco-editor-input-bindings.ts b/src/renderer/src/components/editor/monaco/monaco-editor-input-bindings.ts
+index 6f66c821..ba425d01 100644
+--- a/src/renderer/src/components/editor/monaco/monaco-editor-input-bindings.ts
++++ b/src/renderer/src/components/editor/monaco/monaco-editor-input-bindings.ts
+@@ -1,3 +1,4 @@
++import { registerFileSearchSelectedTextProvider } from '@/lib/files/search/file-search-selection'
+ import type { Dispatch, MutableRefObject, SetStateAction } from 'react'
+ import type { editor } from 'monaco-editor'
+ import { toast } from 'sonner'
+@@ -25,6 +26,7 @@ import type { MonacoEditorPropsRef } from './monaco-editor-mount-params'
+ 
+ type MonacoEditorInputBindingsParams = {
+   editorInstance: editor.IStandaloneCodeEditor
++  unregisterFileSearchSelectionRef: MutableRefObject<(() => void) | null>
+   worktreeId: string | undefined
+   passiveMirror?: boolean
+   editorContainerRef: MutableRefObject<HTMLDivElement | null>
+@@ -43,6 +45,7 @@ export function installMonacoEditorInputBindings(params: MonacoEditorInputBindin
+   disposeInputBindings: () => void
+ } {
+   const {
++    unregisterFileSearchSelectionRef,
+     editorInstance,
+     worktreeId,
+     passiveMirror = false,
+@@ -54,6 +57,19 @@ export function installMonacoEditorInputBindings(params: MonacoEditorInputBindin
+     setCommentPopover,
+     setSelectionAnnotationTarget
+   } = params
++  unregisterFileSearchSelectionRef.current?.()
++  unregisterFileSearchSelectionRef.current = registerFileSearchSelectedTextProvider(() => {
++    if (!editorInstance.hasTextFocus()) {
++      return null
++    }
++    const model = editorInstance.getModel()
++    const selection = editorInstance.getSelection()
++    if (!model || !selection || selection.isEmpty()) {
++      return null
++    }
++    // Why: Monaco selections live in its text model, not the DOM selection API that app shortcuts read.
++    return model.getValueInRange(selection)
++  })
+ 
+   const editorDomNode = editorInstance.getContainerDomNode()
+   const pasteCaptureNode = editorContainerRef.current ?? editorDomNode
+diff --git a/src/renderer/src/components/editor/monaco/monaco-internal-test-module-types.ts b/src/renderer/src/components/editor/monaco/monaco-internal-test-module-types.ts
+index 9a4209d3..1dfdd33e 100644
+--- a/src/renderer/src/components/editor/monaco/monaco-internal-test-module-types.ts
++++ b/src/renderer/src/components/editor/monaco/monaco-internal-test-module-types.ts
+@@ -40,3 +40,20 @@ declare module 'monaco-editor/esm/vs/editor/standalone/browser/standaloneService
+ declare module 'monaco-editor/esm/vs/platform/label/common/label.js' {
+   export const ILabelService: unknown
+ }
++
++declare module 'monaco-editor/esm/vs/platform/commands/common/commands.js' {
++  export const ICommandService: unknown
++}
++
++declare module 'monaco-editor/esm/vs/platform/quickinput/common/quickInput.js' {
++  export const IQuickInputService: unknown
++}
++
++declare module 'monaco-editor/esm/vs/editor/browser/services/bulkEditService.js' {
++  export const IBulkEditService: unknown
++}
++declare module 'monaco-editor/esm/vs/platform/undoRedo/common/undoRedo.js' {
++  export class UndoRedoGroup {
++    constructor()
++  }
++}
+diff --git a/src/renderer/src/components/editor/monaco/monaco-lsp-analysis.ts b/src/renderer/src/components/editor/monaco/monaco-lsp-analysis.ts
+new file mode 100644
+index 00000000..66db8d2d
+--- /dev/null
++++ b/src/renderer/src/components/editor/monaco/monaco-lsp-analysis.ts
+@@ -0,0 +1,229 @@
++import type { ProviderRegistration } from './monaco-lsp-provider'
++import type * as Monaco from 'monaco-editor'
++import { query, type Range } from './monaco-lsp-session'
++import {
++  toMonacoRange,
++  lspRange,
++  markdown,
++  edit,
++  type TextEdit,
++  type Markup
++} from './monaco-lsp-protocol'
++import { writable } from './monaco-lsp-workspace-edits'
++export function installLspAnalysisProviders(
++  monaco: typeof Monaco,
++  registration: ProviderRegistration
++): void {
++  registration.disposables.push(
++    monaco.languages.registerDocumentFormattingEditProvider(registration.languageId, {
++      provideDocumentFormattingEdits: async (model, options, token) =>
++        writable(model)
++          ? (await query<TextEdit[]>(model, 'formatting', undefined, token, { options }))?.map(edit)
++          : []
++    })
++  )
++  registration.disposables.push(
++    monaco.languages.registerOnTypeFormattingEditProvider(registration.languageId, {
++      autoFormatTriggerCharacters: registration.format,
++      provideOnTypeFormattingEdits: async (model, position, ch, options, token) =>
++        writable(model)
++          ? (
++              await query<TextEdit[]>(model, 'onTypeFormatting', position, token, { ch, options })
++            )?.map(edit)
++          : []
++    })
++  )
++  registration.disposables.push(
++    monaco.languages.registerDocumentRangeFormattingEditProvider(registration.languageId, {
++      provideDocumentRangeFormattingEdits: async (model, range, options, token) =>
++        writable(model)
++          ? (
++              await query<TextEdit[]>(model, 'rangeFormatting', undefined, token, {
++                range: lspRange(range),
++                options
++              })
++            )?.map(edit)
++          : []
++    })
++  )
++
++  registration.disposables.push(
++    monaco.languages.registerDocumentHighlightProvider(registration.languageId, {
++      provideDocumentHighlights: async (model, position, token) =>
++        (await query<{ range: Range; kind?: number }[]>(model, 'highlights', position, token))?.map(
++          (value) => ({ range: toMonacoRange(value.range), kind: (value.kind ?? 1) - 1 })
++        )
++    })
++  )
++  registration.disposables.push(
++    monaco.languages.registerFoldingRangeProvider(registration.languageId, {
++      provideFoldingRanges: async (model, _context, token) =>
++        (
++          await query<{ startLine: number; endLine: number; kind?: string }[]>(
++            model,
++            'foldingRanges',
++            undefined,
++            token
++          )
++        )?.map((value) => ({
++          start: value.startLine + 1,
++          end: value.endLine + 1,
++          kind: value.kind ? monaco.languages.FoldingRangeKind.fromValue(value.kind) : undefined
++        }))
++    })
++  )
++  registration.disposables.push(
++    monaco.languages.registerSelectionRangeProvider(registration.languageId, {
++      provideSelectionRanges: async (model, positions, token) => {
++        type Selection = { range: Range; parent?: Selection }
++        const result = await query<Selection[]>(model, 'selectionRanges', undefined, token, {
++          positions: positions.map((position) => ({
++            line: position.lineNumber - 1,
++            character: position.column - 1
++          }))
++        })
++        return (result ?? []).map((value) => {
++          const ranges: Monaco.languages.SelectionRange[] = []
++          for (let current: Selection | undefined = value; current; current = current.parent) {
++            ranges.push({ range: toMonacoRange(current.range) })
++          }
++          return ranges
++        })
++      }
++    })
++  )
++  registration.disposables.push(
++    monaco.languages.registerDocumentSymbolProvider(registration.languageId, {
++      provideDocumentSymbols: async (model, token) => {
++        type Symbol = {
++          name: string
++          detail?: string
++          kind: number
++          range: Range
++          selectionRange: Range
++          children?: Symbol[]
++          tags?: number[]
++        }
++        const convert = (symbol: Symbol): Monaco.languages.DocumentSymbol => ({
++          name: symbol.name,
++          detail: symbol.detail ?? '',
++          kind: symbol.kind - 1,
++          range: toMonacoRange(symbol.range),
++          selectionRange: toMonacoRange(symbol.selectionRange),
++          tags: symbol.tags ?? [],
++          children: symbol.children?.map(convert)
++        })
++        return (await query<Symbol[]>(model, 'symbols', undefined, token))?.map(convert)
++      }
++    })
++  )
++  registration.disposables.push(
++    monaco.languages.registerInlayHintsProvider(registration.languageId, {
++      provideInlayHints: async (model, range, token) => {
++        type Hint = {
++          position: { line: number; character: number }
++          label: string | { value: string; tooltip?: Markup }[]
++          kind?: number
++          paddingLeft?: boolean
++          paddingRight?: boolean
++          tooltip?: Markup
++          textEdits?: TextEdit[]
++        }
++        const result = await query<Hint[]>(model, 'inlayHints', undefined, token, {
++          range: lspRange(range)
++        })
++        return {
++          hints: (result ?? []).map((hint) => ({
++            position: { lineNumber: hint.position.line + 1, column: hint.position.character + 1 },
++            label:
++              typeof hint.label === 'string'
++                ? hint.label
++                : hint.label.map((part) => ({
++                    label: part.value,
++                    tooltip: markdown(part.tooltip)
++                  })),
++            kind: hint.kind,
++            paddingLeft: hint.paddingLeft,
++            paddingRight: hint.paddingRight,
++            tooltip: markdown(hint.tooltip),
++            textEdits: writable(model) ? hint.textEdits?.map(edit) : undefined
++          })),
++          dispose() {}
++        }
++      }
++    })
++  )
++  const tokenTypes = [
++    'namespace',
++    'type',
++    'class',
++    'enum',
++    'interface',
++    'struct',
++    'typeParameter',
++    'parameter',
++    'variable',
++    'property',
++    'enumMember',
++    'event',
++    'function',
++    'method',
++    'macro',
++    'keyword',
++    'modifier',
++    'comment',
++    'string',
++    'number',
++    'regexp',
++    'operator',
++    'decorator'
++  ]
++  const tokenModifiers = [
++    'declaration',
++    'definition',
++    'readonly',
++    'static',
++    'deprecated',
++    'abstract',
++    'async',
++    'modification',
++    'documentation',
++    'defaultLibrary'
++  ]
++  registration.disposables.push(
++    monaco.languages.registerDocumentSemanticTokensProvider(registration.languageId, {
++      getLegend: () => ({ tokenTypes, tokenModifiers }),
++      releaseDocumentSemanticTokens() {},
++      provideDocumentSemanticTokens: async (model, _lastResultId, token) => {
++        const capabilities = await query<{
++          semanticTokensProvider?: { legend: { tokenTypes: string[]; tokenModifiers: string[] } }
++        }>(model, 'capabilities', undefined, token)
++        const result = await query<{ data: number[]; resultId?: string }>(
++          model,
++          'semanticTokens',
++          undefined,
++          token
++        )
++        if (!result || !capabilities?.semanticTokensProvider) {
++          return null
++        }
++        const legend = capabilities.semanticTokensProvider.legend
++        const data = new Uint32Array(result.data)
++        for (let i = 0; i < data.length; i += 5) {
++          data[i + 3] = Math.max(0, tokenTypes.indexOf(legend.tokenTypes[data[i + 3]]))
++          let bits = 0
++          for (let bit = 0; bit < legend.tokenModifiers.length; bit++) {
++            if (data[i + 4] & (1 << bit)) {
++              const index = tokenModifiers.indexOf(legend.tokenModifiers[bit])
++              if (index !== -1) {
++                bits |= 1 << index
++              }
++            }
++          }
++          data[i + 4] = bits
++        }
++        return { data, resultId: result.resultId }
++      }
++    })
++  )
++}
+diff --git a/src/renderer/src/components/editor/monaco/monaco-lsp-bulk-edits.ts b/src/renderer/src/components/editor/monaco/monaco-lsp-bulk-edits.ts
+new file mode 100644
+index 00000000..4f7788a1
+--- /dev/null
++++ b/src/renderer/src/components/editor/monaco/monaco-lsp-bulk-edits.ts
+@@ -0,0 +1,69 @@
++import type * as Monaco from 'monaco-editor'
++import { StandaloneServices } from 'monaco-editor/esm/vs/editor/standalone/browser/standaloneServices.js'
++import { IBulkEditService } from 'monaco-editor/esm/vs/editor/browser/services/bulkEditService.js'
++import { UndoRedoGroup } from 'monaco-editor/esm/vs/platform/undoRedo/common/undoRedo.js'
++import { writable } from './monaco-lsp-workspace-edits'
++
++const approved = new WeakSet<Monaco.languages.WorkspaceEdit>()
++let installed = false
++export function groupLspEdits(
++  monaco: typeof Monaco,
++  edit: Monaco.languages.WorkspaceEdit
++): Monaco.languages.WorkspaceEdit {
++  approved.add(edit)
++  if (!installed) {
++    installed = true
++    // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: Monaco registers the bulk edit service with this apply contract.
++    const service = StandaloneServices.get(IBulkEditService) as {
++      apply: (
++        edit: Monaco.languages.WorkspaceEdit,
++        options?: unknown
++      ) => Promise<{ isApplied: boolean; ariaSummary: string }>
++    }
++    const original = service.apply.bind(service)
++    service.apply = async (value, options) => {
++      if (!approved.has(value)) {
++        return original(value, options)
++      }
++      approved.delete(value)
++      const targets = new Map<
++        Monaco.editor.ITextModel,
++        Monaco.editor.IIdentifiedSingleEditOperation[]
++      >()
++      for (const item of value.edits) {
++        if (!('textEdit' in item)) {
++          throw new Error('Only text edits are supported')
++        }
++        const target = monaco.editor.getModel(item.resource)
++        if (
++          !target ||
++          !writable(target) ||
++          (item.versionId !== undefined && target.getVersionId() !== item.versionId)
++        ) {
++          throw new Error('Edit target changed or is read-only')
++        }
++        let changes = targets.get(target)
++        if (!changes) {
++          changes = []
++          targets.set(target, changes)
++        }
++        changes.push({
++          range: monaco.Range.lift(item.textEdit.range),
++          text: item.textEdit.text,
++          forceMoveMarkers: true
++        })
++      }
++      const group = new UndoRedoGroup()
++      for (const [model, changes] of targets) {
++        model.pushStackElement()
++        Reflect.apply(model.pushEditOperations, model, [[], changes, () => [], group])
++        model.pushStackElement()
++      }
++      return {
++        isApplied: targets.size > 0,
++        ariaSummary: `${value.edits.length} edits in ${targets.size} files`
++      }
++    }
++  }
++  return edit
++}
+diff --git a/src/renderer/src/components/editor/monaco/monaco-lsp-completion.ts b/src/renderer/src/components/editor/monaco/monaco-lsp-completion.ts
+new file mode 100644
+index 00000000..b4cc27cc
+--- /dev/null
++++ b/src/renderer/src/components/editor/monaco/monaco-lsp-completion.ts
+@@ -0,0 +1,75 @@
++import type * as Monaco from 'monaco-editor'
++import { toMonacoRange, markdown, edit, type Completion } from './monaco-lsp-protocol'
++
++export function completionConverter(monaco: typeof Monaco) {
++  const kinds = [
++    monaco.languages.CompletionItemKind.Text,
++    monaco.languages.CompletionItemKind.Method,
++    monaco.languages.CompletionItemKind.Function,
++    monaco.languages.CompletionItemKind.Constructor,
++    monaco.languages.CompletionItemKind.Field,
++    monaco.languages.CompletionItemKind.Variable,
++    monaco.languages.CompletionItemKind.Class,
++    monaco.languages.CompletionItemKind.Interface,
++    monaco.languages.CompletionItemKind.Module,
++    monaco.languages.CompletionItemKind.Property,
++    monaco.languages.CompletionItemKind.Unit,
++    monaco.languages.CompletionItemKind.Value,
++    monaco.languages.CompletionItemKind.Enum,
++    monaco.languages.CompletionItemKind.Keyword,
++    monaco.languages.CompletionItemKind.Snippet,
++    monaco.languages.CompletionItemKind.Color,
++    monaco.languages.CompletionItemKind.File,
++    monaco.languages.CompletionItemKind.Reference,
++    monaco.languages.CompletionItemKind.Folder,
++    monaco.languages.CompletionItemKind.EnumMember,
++    monaco.languages.CompletionItemKind.Constant,
++    monaco.languages.CompletionItemKind.Struct,
++    monaco.languages.CompletionItemKind.Event,
++    monaco.languages.CompletionItemKind.Operator,
++    monaco.languages.CompletionItemKind.TypeParameter
++  ]
++  const completion = (
++    model: Monaco.editor.ITextModel,
++    position: Monaco.IPosition,
++    item: Completion
++  ): Monaco.languages.CompletionItem => {
++    const word = model.getWordUntilPosition(position)
++    const textEdit = item.textEdit
++    return {
++      label: item.labelDetails
++        ? {
++            label: item.label,
++            detail: item.labelDetails.detail,
++            description: item.labelDetails.description
++          }
++        : item.label,
++      kind: kinds[(item.kind ?? 1) - 1] ?? monaco.languages.CompletionItemKind.Text,
++      detail: item.detail,
++      documentation: markdown(item.documentation),
++      insertText: textEdit?.newText ?? item.insertText ?? item.label,
++      insertTextRules:
++        item.insertTextFormat === 2
++          ? monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet
++          : undefined,
++      range:
++        textEdit?.insert && textEdit.replace
++          ? { insert: toMonacoRange(textEdit.insert), replace: toMonacoRange(textEdit.replace) }
++          : textEdit?.range
++            ? toMonacoRange(textEdit.range)
++            : {
++                startLineNumber: position.lineNumber,
++                endLineNumber: position.lineNumber,
++                startColumn: word.startColumn,
++                endColumn: word.endColumn
++              },
++      additionalTextEdits: item.additionalTextEdits?.map(edit),
++      sortText: item.sortText,
++      filterText: item.filterText,
++      preselect: item.preselect,
++      commitCharacters: item.commitCharacters,
++      tags: item.tags?.includes(1) ? [monaco.languages.CompletionItemTag.Deprecated] : undefined
++    }
++  }
++  return completion
++}
+diff --git a/src/renderer/src/components/editor/monaco/monaco-lsp-diagnostics.ts b/src/renderer/src/components/editor/monaco/monaco-lsp-diagnostics.ts
+new file mode 100644
+index 00000000..f9bc5490
+--- /dev/null
++++ b/src/renderer/src/components/editor/monaco/monaco-lsp-diagnostics.ts
+@@ -0,0 +1,96 @@
++import { subscribeAppStoreKeys } from '@/store/use-app-store-keys'
++import type * as Monaco from 'monaco-editor'
++import { useAppStore } from '@/store/index'
++import { contextAt, query, type Range } from './monaco-lsp-session'
++import { toMonacoRange } from './monaco-lsp-protocol'
++type Diagnostic = {
++  range: Range
++  message: string
++  severity?: number
++  code?: string | number
++  source?: string
++  tags?: number[]
++}
++export function installLspDiagnostics(
++  monaco: typeof Monaco,
++  model: Monaco.editor.ITextModel
++): () => void {
++  const owner = `orca.language.${model.getLanguageId()}`
++  let disposed = false
++  let running = false
++  const refresh = async (): Promise<void> => {
++    if (disposed || running || model.isDisposed() || !model.isAttachedToEditor()) {
++      return
++    }
++    running = true
++    try {
++      const result = await query<{ items: Diagnostic[] }>(model, 'diagnostics')
++      if (!disposed && !model.isDisposed()) {
++        monaco.editor.setModelMarkers(
++          model,
++          owner,
++          (result?.items ?? []).map((item) => ({
++            ...toMonacoRange(item.range),
++            message: item.message,
++            severity:
++              item.severity === 1
++                ? monaco.MarkerSeverity.Error
++                : item.severity === 2
++                  ? monaco.MarkerSeverity.Warning
++                  : item.severity === 4
++                    ? monaco.MarkerSeverity.Hint
++                    : monaco.MarkerSeverity.Info,
++            code: item.code === undefined ? undefined : String(item.code),
++            source: item.source ?? owner,
++            tags: item.tags
++          }))
++        )
++      }
++    } finally {
++      running = false
++    }
++  }
++  // Check soon after a change, then back off while waiting for indexing or a Cargo check.
++  let timer: ReturnType<typeof setTimeout> | undefined
++  let revision = 0
++  const schedule = (delay: number): void => {
++    clearTimeout(timer)
++    const current = ++revision
++    timer = setTimeout(async () => {
++      await refresh()
++      if (!disposed && current === revision) {
++        schedule(Math.min(delay * 2, 10000))
++      }
++    }, delay)
++  }
++  let files = useAppStore.getState().openFiles
++  const saved = subscribeAppStoreKeys(['openFiles'], () => {
++    const previous = files
++    files = useAppStore.getState().openFiles
++    const context = contextAt(model.uri.toString())
++    if (!context || context.readOnly || disposed || model.isDisposed()) {
++      return
++    }
++    const file = files.find((candidate) => candidate.id === context.fileId)
++    const old = previous.find((candidate) => candidate.id === context.fileId)
++    if (old?.isDirty && file && !file.isDirty && !file.readOnly) {
++      void query(model, 'save')
++      schedule(350)
++    }
++  })
++  schedule(450)
++  const changes = model.onDidChangeContent(() => {
++    schedule(300)
++    monaco.editor.setModelMarkers(model, owner, [])
++  })
++  void refresh()
++  return () => {
++    disposed = true
++    saved()
++    clearTimeout(timer)
++    changes.dispose()
++    if (!model.isDisposed()) {
++      monaco.editor.setModelMarkers(model, owner, [])
++    }
++  }
++}
+diff --git a/src/renderer/src/components/editor/monaco/monaco-lsp-editing.ts b/src/renderer/src/components/editor/monaco/monaco-lsp-editing.ts
+new file mode 100644
+index 00000000..fdbabe9f
+--- /dev/null
++++ b/src/renderer/src/components/editor/monaco/monaco-lsp-editing.ts
+@@ -0,0 +1,255 @@
++import { completionConverter } from './monaco-lsp-completion'
++import { translate } from '@/i18n/i18n'
++import type { ProviderRegistration } from './monaco-lsp-provider'
++import { installLspAnalysisProviders } from './monaco-lsp-analysis'
++import type * as Monaco from 'monaco-editor'
++import { workspaceEdit, writable, type WorkspaceEdit } from './monaco-lsp-workspace-edits'
++import {
++  toMonacoRange,
++  lspRange,
++  markdown,
++  type Markup,
++  type Completion,
++  type Action
++} from './monaco-lsp-protocol'
++import { query, type Range } from './monaco-lsp-session'
++
++const completionSources = new WeakMap<
++  Monaco.languages.CompletionItem,
++  { model: Monaco.editor.ITextModel; position: Monaco.IPosition; item: Completion; version: number }
++>()
++const actionSources = new WeakMap<
++  Monaco.languages.CodeAction,
++  {
++    model: Monaco.editor.ITextModel
++    item: Action
++    version: number
++    versions: Map<Monaco.editor.ITextModel, number>
++  }
++>()
++export function installLspEditingProviders(
++  monaco: typeof Monaco,
++  registration: ProviderRegistration
++): void {
++  const completion = completionConverter(monaco)
++  registration.disposables.push(
++    monaco.languages.registerCompletionItemProvider(registration.languageId, {
++      triggerCharacters: registration.completion,
++      provideCompletionItems: async (model, position, context, token) => {
++        const result = await query<Completion[] | { items: Completion[]; isIncomplete?: boolean }>(
++          model,
++          'completion',
++          position,
++          token,
++          {
++            context: {
++              triggerKind: context.triggerKind + 1,
++              triggerCharacter: context.triggerCharacter
++            }
++          }
++        )
++        if (!result) {
++          return null
++        }
++        return {
++          incomplete: !Array.isArray(result) && result.isIncomplete,
++          suggestions: (Array.isArray(result) ? result : result.items).map((item) => {
++            const suggestion = completion(model, position, item)
++            completionSources.set(suggestion, {
++              model,
++              position,
++              item,
++              version: model.getVersionId()
++            })
++            return suggestion
++          })
++        }
++      },
++      resolveCompletionItem: async (suggestion, token) => {
++        const source = completionSources.get(suggestion)
++        if (
++          !source ||
++          source.model.isDisposed() ||
++          source.model.getVersionId() !== source.version
++        ) {
++          return suggestion
++        }
++        const item = await query<Completion>(source.model, 'completionResolve', undefined, token, {
++          item: source.item
++        })
++        return item
++          ? { ...suggestion, ...completion(source.model, source.position, item) }
++          : suggestion
++      }
++    })
++  )
++  registration.disposables.push(
++    monaco.languages.registerSignatureHelpProvider(registration.languageId, {
++      signatureHelpTriggerCharacters: registration.signature,
++      signatureHelpRetriggerCharacters: registration.retrigger,
++      provideSignatureHelp: async (model, position, token) => {
++        const result = await query<{
++          signatures: {
++            label: string
++            documentation?: Markup
++            parameters?: { label: string | [number, number]; documentation?: Markup }[]
++            activeParameter?: number
++          }[]
++          activeSignature?: number
++          activeParameter?: number
++        }>(model, 'signatureHelp', position, token)
++        return result?.signatures?.length
++          ? {
++              value: {
++                signatures: result.signatures.map((signature) => ({
++                  ...signature,
++                  documentation: markdown(signature.documentation),
++                  parameters: (signature.parameters ?? []).map((parameter) => ({
++                    ...parameter,
++                    documentation: markdown(parameter.documentation)
++                  }))
++                })),
++                activeSignature: result.activeSignature ?? 0,
++                activeParameter: result.activeParameter ?? 0
++              },
++              dispose() {}
++            }
++          : null
++      }
++    })
++  )
++  registration.disposables.push(
++    monaco.languages.registerRenameProvider(registration.languageId, {
++      resolveRenameLocation: async (model, position, token) => {
++        if (!writable(model)) {
++          return {
++            range: model.getFullModelRange(),
++            text: '',
++            rejectReason: translate('editorLanguage.readOnly', 'The document is read-only')
++          }
++        }
++        const result = await query<Range | { range: Range; placeholder?: string }>(
++          model,
++          'prepareRename',
++          position,
++          token
++        )
++        const range = result ? toMonacoRange('range' in result ? result.range : result) : undefined
++        return range
++          ? {
++              range,
++              text:
++                result && 'placeholder' in result
++                  ? (result.placeholder ?? model.getValueInRange(range))
++                  : model.getValueInRange(range)
++            }
++          : {
++              range: model.getFullModelRange(),
++              text: '',
++              rejectReason: translate(
++                'editorLanguage.cannotRename',
++                'Cannot rename at this position'
++              )
++            }
++      },
++      provideRenameEdits: async (model, position, newName, token) => {
++        const result = await query<WorkspaceEdit>(model, 'rename', position, token, { newName })
++        return (
++          (await workspaceEdit(monaco, model, result ?? undefined)) ?? {
++            edits: [],
++            rejectReason: translate('editorLanguage.cannotRename', 'Cannot rename at this position')
++          }
++        )
++      }
++    })
++  )
++  registration.disposables.push(
++    monaco.languages.registerCodeActionProvider(
++      registration.languageId,
++      {
++        provideCodeActions: async (model, range, context, token) => {
++          if (!writable(model)) {
++            return { actions: [], dispose() {} }
++          }
++          const diagnostics = context.markers.map((marker) => ({
++            range: lspRange(marker),
++            message: marker.message,
++            code: typeof marker.code === 'object' ? marker.code.value : marker.code,
++            source: marker.source,
++            severity:
++              marker.severity === monaco.MarkerSeverity.Error
++                ? 1
++                : marker.severity === monaco.MarkerSeverity.Warning
++                  ? 2
++                  : 3
++          }))
++          const result = await query<Action[]>(model, 'codeActions', undefined, token, {
++            range: lspRange(range),
++            context: { diagnostics, ...(context.only ? { only: [context.only] } : {}) }
++          })
++          const actions = (result ?? [])
++            .filter((item) => !item.command || item.edit)
++            .map((item) => {
++              const action: Monaco.languages.CodeAction = {
++                title: item.title,
++                kind: item.kind,
++                disabled: item.disabled?.reason,
++                isPreferred: item.isPreferred
++              }
++              actionSources.set(action, {
++                model,
++                item,
++                version: model.getVersionId(),
++                versions: new Map(
++                  monaco.editor
++                    .getModels()
++                    .map((candidate) => [candidate, candidate.getVersionId()])
++                )
++              })
++              return action
++            })
++          return { actions, dispose() {} }
++        },
++        resolveCodeAction: async (action, token) => {
++          const source = actionSources.get(action)
++          if (
++            !source ||
++            source.model.isDisposed() ||
++            source.model.getVersionId() !== source.version ||
++            monaco.editor.getModels().some((candidate) => !source.versions.has(candidate)) ||
++            [...source.versions].some(
++              ([candidate, version]) =>
++                candidate.isDisposed() || candidate.getVersionId() !== version
++            )
++          ) {
++            return {
++              ...action,
++              disabled: translate('editorLanguage.changed', 'The document changed. Try again.')
++            }
++          }
++          const item = source.item.edit
++            ? source.item
++            : await query<Action>(source.model, 'codeActionResolve', undefined, token, {
++                item: source.item
++              })
++          const result = await workspaceEdit(monaco, source.model, item?.edit)
++          return result
++            ? { ...action, edit: result }
++            : { ...action, disabled: translate('editorLanguage.noEdits', 'No edits available') }
++        }
++      },
++      {
++        providedCodeActionKinds: [
++          'quickfix',
++          'refactor',
++          'refactor.extract',
++          'refactor.inline',
++          'refactor.rewrite',
++          'source',
++          'source.organizeImports'
++        ]
++      }
++    )
++  )
++  installLspAnalysisProviders(monaco, registration)
++}
+diff --git a/src/renderer/src/components/editor/monaco/monaco-lsp-language.ts b/src/renderer/src/components/editor/monaco/monaco-lsp-language.ts
+new file mode 100644
+index 00000000..1083b276
+--- /dev/null
++++ b/src/renderer/src/components/editor/monaco/monaco-lsp-language.ts
+@@ -0,0 +1,239 @@
++import { locations, openLocation, installProviders } from './monaco-lsp-navigation'
++import { translate } from '@/i18n/i18n'
++import { usePluginPanelsStore } from '@/store/plugins/catalog/plugin-contribution-catalog'
++import { providerFor, describeProvider, acquireRegistration } from './monaco-lsp-provider'
++import type { ProviderRegistration } from './monaco-lsp-provider'
++import { configureLspEditor, workspaceRelativePath } from './monaco-lsp-protocol'
++import { installLspWorkspaceSymbols } from './monaco-lsp-workspace-symbols'
++import { loadLocations, releasePreviews } from './monaco-lsp-previews'
++import type * as Monaco from 'monaco-editor'
++import { installLspDiagnostics } from './monaco-lsp-diagnostics'
++import { toast } from 'sonner'
++import { useAppStore } from '@/store/index'
++import { resolveWorkspaceDirectory } from '@/lib/workspace/paths/workspace-directory'
++import { getKnownExecutionHostIdForWorktree } from '@/lib/workspace/ownership/worktree-runtime-owner'
++import { toEditorModelUri } from '../model-lifetime/identity/editor-model-uri'
++import { StandaloneServices } from 'monaco-editor/esm/vs/editor/standalone/browser/standaloneServices.js'
++import { ICommandService } from 'monaco-editor/esm/vs/platform/commands/common/commands.js'
++
++import {
++  contextAt,
++  rememberContext,
++  trackModel,
++  query,
++  type Range,
++  type CallItem
++} from './monaco-lsp-session'
++
++function attachEditor(
++  provider: ProviderRegistration,
++  editor: Monaco.editor.IStandaloneCodeEditor,
++  monaco: typeof Monaco,
++  args: EditorBinding
++): () => void {
++  if (!args.worktreeId) {
++    return () => {}
++  }
++  const state = useAppStore.getState()
++  const file = state.openFiles.find((candidate) => candidate.id === args.fileId)
++  if (
++    !file ||
++    file.worktreeId !== args.worktreeId ||
++    file.filePath !== args.filePath ||
++    file.mode !== 'edit' ||
++    file.runtimeEnvironmentId ||
++    file.externalSshTargetId ||
++    getKnownExecutionHostIdForWorktree(state, args.worktreeId) !== 'local'
++  ) {
++    return () => {}
++  }
++  const root = resolveWorkspaceDirectory(state, args.worktreeId, 'local')
++  if (!root) {
++    return () => {}
++  }
++  const model = editor.getModel()
++  const previous = model && contextAt(model.uri.toString())
++  if (
++    !model ||
++    model.getLanguageId() !== provider.languageId ||
++    (!workspaceRelativePath(root, args.filePath) &&
++      (!previous ||
++        previous.identity !== provider.identity ||
++        previous.filePath !== args.filePath ||
++        previous.worktreeId !== args.worktreeId ||
++        previous.workspaceRoot !== root))
++  ) {
++    return () => {}
++  }
++  const release = acquireRegistration(provider, (registration) =>
++    installProviders(monaco, registration)
++  )
++  rememberContext(model.uri.toString(), {
++    identity: provider.identity,
++    languageId: provider.languageId,
++    commandId: provider.commandId,
++    pluginKey: provider.pluginKey,
++    fileId: args.fileId,
++    filePath: args.filePath,
++    worktreeId: args.worktreeId,
++    workspaceRoot: root,
++    modelOwnerKey: args.modelOwnerKey ?? '',
++    readOnly:
++      args.readOnly() ||
++      file.readOnly === true ||
++      workspaceRelativePath(root, args.filePath) === null
++  })
++  trackModel(model)
++  void query(model, 'sync')
++  const stopDiagnostics = installLspDiagnostics(monaco, model)
++  const restore = configureLspEditor(editor)
++  const workspaceSymbols = installLspWorkspaceSymbols(editor, async (location) => {
++    const [target] = locations(monaco, model, location)
++    const context = contextAt(model.uri.toString())
++    if (target && context) {
++      await openLocation(monaco, context, target.uri.fsPath, target.range)
++    }
++  })
++  const actions = (['incoming', 'outgoing'] as const).map((direction) =>
++    editor.addAction({
++      id: `orca.language.${direction}Calls`,
++      label:
++        direction === 'incoming'
++          ? translate('editorLanguage.incoming', 'Show callers')
++          : translate('editorLanguage.outgoing', 'Show callees'),
++      contextMenuGroupId: 'navigation',
++      contextMenuOrder: direction === 'incoming' ? 1.6 : 1.7,
++      run: async () => {
++        const position = editor.getPosition()
++        if (!position) {
++          return
++        }
++        const items = await query<CallItem[]>(model, 'prepareCallHierarchy', position)
++        if (!items?.length) {
++          toast.info(translate('editorLanguage.noCalls', 'No calls at this position'))
++          return
++        }
++        const results = await Promise.all(
++          items.map((item) =>
++            query<{ from?: CallItem; to?: CallItem; fromRanges: Range[] }[]>(
++              model,
++              direction === 'incoming' ? 'incomingCalls' : 'outgoingCalls',
++              undefined,
++              undefined,
++              { item }
++            )
++          )
++        )
++        const refs = results.flatMap((calls) =>
++          (calls ?? []).flatMap((call) => {
++            const target = direction === 'incoming' ? call.from : call.to
++            return target
++              ? locations(monaco, model, { uri: target.uri, range: target.selectionRange })
++              : []
++          })
++        )
++        if (refs.length) {
++          await loadLocations(monaco, refs)
++          // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: Monaco registers this command service with executeCommand.
++          const commands = StandaloneServices.get(ICommandService) as {
++            executeCommand: (id: string, ...args: unknown[]) => Promise<unknown>
++          }
++          await commands.executeCommand('editor.action.showReferences', model.uri, position, refs)
++        } else {
++          toast.info(translate('editorLanguage.noResults', 'No calls found'))
++        }
++      }
++    })
++  )
++  return () => {
++    release()
++    restore()
++    stopDiagnostics()
++    workspaceSymbols.dispose()
++    actions.forEach((action) => action.dispose())
++    releasePreviews()
++  }
++}
++
++type EditorBinding = {
++  fileId: string
++  filePath: string
++  worktreeId?: string
++  modelOwnerKey?: string
++  readOnly: () => boolean
++}
++
++export function bindLanguageEditor(
++  editor: Monaco.editor.IStandaloneCodeEditor,
++  monaco: typeof Monaco,
++  args: EditorBinding
++): () => void {
++  if (!args.worktreeId || !window.api?.plugins?.invokeCommand) {
++    return () => {}
++  }
++  let release: (() => void) | undefined
++  let identity: string | undefined
++  let revision = 0
++  const refresh = (): void => {
++    const model = editor.getModel()
++    const languageId = model?.getLanguageId()
++    const provider =
++      languageId &&
++      model &&
++      model.uri.toString() ===
++        monaco.Uri.parse(toEditorModelUri(args.filePath, args.modelOwnerKey)).toString() &&
++      getKnownExecutionHostIdForWorktree(useAppStore.getState(), args.worktreeId) === 'local'
++        ? providerFor(usePluginPanelsStore.getState().plugins, languageId)
++        : undefined
++    if (identity === provider?.identity) {
++      return
++    }
++    identity = provider?.identity
++    const current = ++revision
++    release?.()
++    release = undefined
++    if (!model || !provider) {
++      return
++    }
++    void window.api.plugins
++      .invokeCommand({
++        pluginKey: provider.pluginKey,
++        commandId: provider.commandId,
++        args: { method: 'describe', protocol: 1, languageId }
++      })
++      .then((value) => {
++        if (revision !== current || model.isDisposed() || editor.getModel() !== model) {
++          return
++        }
++        const registration = describeProvider(provider, value)
++        if (registration) {
++          release = attachEditor(registration, editor, monaco, args)
++        }
++      })
++      .catch((error) => {
++        if (revision === current) {
++          identity = undefined
++          toast.error(translate('editorLanguage.queryFailed', 'Language service request failed'), {
++            description: String(error)
++          })
++        }
++      })
++  }
++  const unsubscribe = usePluginPanelsStore.subscribe(refresh)
++  const language = editor.onDidChangeModelLanguage(refresh)
++  const model = editor.onDidChangeModel(() => {
++    identity = undefined
++    revision++
++    release?.()
++    release = undefined
++    refresh()
++  })
++  refresh()
++  return () => {
++    revision++
++    unsubscribe()
++    language.dispose()
++    model.dispose()
++    release?.()
++  }
++}
+diff --git a/src/renderer/src/components/editor/monaco/monaco-lsp-lenses.ts b/src/renderer/src/components/editor/monaco/monaco-lsp-lenses.ts
+new file mode 100644
+index 00000000..cb582eca
+--- /dev/null
++++ b/src/renderer/src/components/editor/monaco/monaco-lsp-lenses.ts
+@@ -0,0 +1,87 @@
++import type { ProviderRegistration } from './monaco-lsp-provider'
++import type * as Monaco from 'monaco-editor'
++import { query, type Range, type Location } from './monaco-lsp-session'
++import { toMonacoRange } from './monaco-lsp-protocol'
++type Lens = { range: Range; command?: { title: string; command: string; arguments?: unknown[] } }
++export function installLspLenses(
++  monaco: typeof Monaco,
++  registration: ProviderRegistration,
++  show: (
++    model: Monaco.editor.ITextModel,
++    position: Monaco.IPosition,
++    locations: Location[]
++  ) => Promise<void>
++): void {
++  const sources = new WeakMap<
++    Monaco.languages.CodeLens,
++    { model: Monaco.editor.ITextModel; item: Lens; version: number }
++  >()
++  const commands = monaco.editor.registerCommand(
++    `orca.lsp.${registration.languageId}.references`,
++    async (_accessor, value: unknown) => {
++      if (typeof value !== 'object' || !value || !('model' in value) || !('item' in value)) {
++        return
++      }
++      // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: only this provider constructs lens command arguments.
++      const { model, item, version } = value as {
++        model: Monaco.editor.ITextModel
++        item: Lens
++        version: number
++      }
++      if (model.isDisposed() || model.getVersionId() !== version) {
++        return
++      }
++      const args = item.command?.arguments
++      const locations = args?.[2]
++      if (Array.isArray(locations)) {
++        await show(
++          model,
++          { lineNumber: item.range.start.line + 1, column: item.range.start.character + 1 },
++          locations
++        )
++      }
++    }
++  )
++  registration.disposables.push(commands)
++  const convert = (model: Monaco.editor.ITextModel, item: Lens): Monaco.languages.CodeLens => {
++    const source = { model, item, version: model.getVersionId() }
++    const lens: Monaco.languages.CodeLens = {
++      range: toMonacoRange(item.range),
++      ...(item.command?.command === 'orca.language.showReferences'
++        ? {
++            command: {
++              id: `orca.lsp.${registration.languageId}.references`,
++              title: item.command.title,
++              arguments: [source]
++            }
++          }
++        : {})
++    }
++    sources.set(lens, source)
++    return lens
++  }
++  registration.disposables.push(
++    monaco.languages.registerCodeLensProvider(registration.languageId, {
++      provideCodeLenses: async (model, token) => ({
++        lenses: ((await query<Lens[]>(model, 'codeLens', undefined, token)) ?? []).map((item) =>
++          convert(model, item)
++        ),
++        dispose() {}
++      }),
++      resolveCodeLens: async (_model, lens, token) => {
++        const source = sources.get(lens)
++        if (
++          !source ||
++          source.model.isDisposed() ||
++          source.model.getVersionId() !== source.version
++        ) {
++          return lens
++        }
++        const result = await query<Lens>(source.model, 'codeLensResolve', undefined, token, {
++          item: source.item
++        })
++        return result ? convert(source.model, result) : lens
++      }
++    })
++  )
++}
+diff --git a/src/renderer/src/components/editor/monaco/monaco-lsp-navigation.ts b/src/renderer/src/components/editor/monaco/monaco-lsp-navigation.ts
+new file mode 100644
+index 00000000..d8603b73
+--- /dev/null
++++ b/src/renderer/src/components/editor/monaco/monaco-lsp-navigation.ts
+@@ -0,0 +1,218 @@
++import { detectLanguage } from '../../../../../shared/editor-language/editor-language-detect'
++import type { ProviderRegistration } from './monaco-lsp-provider'
++import { appStoreActions } from '@/store/actions'
++import { toMonacoRange as toRange, workspaceRelativePath } from './monaco-lsp-protocol'
++import { installLspLenses } from './monaco-lsp-lenses'
++import { loadLocations } from './monaco-lsp-previews'
++import type * as Monaco from 'monaco-editor'
++import { installLspEditingProviders } from './monaco-lsp-editing'
++import { useAppStore } from '@/store/index'
++import { scheduleEditorLineReveal } from '@/store/slices/editor/focus/editor-focus-reveal'
++import { toEditorModelUri } from '../model-lifetime/identity/editor-model-uri'
++import { StandaloneServices } from 'monaco-editor/esm/vs/editor/standalone/browser/standaloneServices.js'
++import { ICommandService } from 'monaco-editor/esm/vs/platform/commands/common/commands.js'
++
++import {
++  contextAt,
++  rememberContext,
++  query,
++  languagePlugin,
++  type Range,
++  type Location,
++  type LanguageContext
++} from './monaco-lsp-session'
++
++type Definition = Monaco.languages.Location
++
++export function locations(
++  monaco: typeof Monaco,
++  model: Monaco.editor.ITextModel,
++  result: Location | Location[] | null
++): Definition[] {
++  const context = contextAt(model.uri.toString())
++  if (!context || !result) {
++    return []
++  }
++  return (Array.isArray(result) ? result : [result]).flatMap((location) => {
++    const target = location.targetUri ?? location.uri
++    const selection = location.targetSelectionRange ?? location.range ?? location.targetRange
++    if (!target || !selection) {
++      return []
++    }
++    const parsed = monaco.Uri.parse(target)
++    if (
++      parsed.scheme !== 'file' ||
++      parsed.authority ||
++      parsed.query ||
++      parsed.fragment ||
++      detectLanguage(parsed.fsPath) !== context.languageId
++    ) {
++      return []
++    }
++    const filePath = parsed.fsPath
++    const uri = monaco.Uri.parse(toEditorModelUri(filePath, context.modelOwnerKey))
++    const file = useAppStore
++      .getState()
++      .openFiles.find(
++        (candidate) =>
++          candidate.filePath === filePath && candidate.worktreeId === context.worktreeId
++      )
++    if (!contextAt(uri.toString())?.fileId) {
++      rememberContext(uri.toString(), {
++        ...context,
++        filePath,
++        fileId: file?.id ?? '',
++        readOnly:
++          file?.readOnly === true ||
++          context.readOnly ||
++          workspaceRelativePath(context.workspaceRoot, filePath) === null
++      })
++    }
++    return [{ uri, range: toRange(selection) }]
++  })
++}
++
++export async function openLocation(
++  monaco: typeof Monaco,
++  context: LanguageContext,
++  filePath: string,
++  range: Monaco.IRange
++): Promise<void> {
++  const relative = workspaceRelativePath(context.workspaceRoot, filePath) ?? filePath
++  const fileId = await appStoreActions.openFile(
++    {
++      filePath,
++      relativePath: relative,
++      worktreeId: context.worktreeId,
++      language: context.languageId,
++      mode: 'edit',
++      runtimeEnvironmentId: null,
++      ...(relative === filePath || context.readOnly ? { readOnly: true } : {})
++    },
++    { preview: true, focusEditor: true, suppressActiveRuntimeFallback: true }
++  )
++  if (!fileId || !languagePlugin(context)) {
++    return
++  }
++  const uri = monaco.Uri.parse(toEditorModelUri(filePath, context.modelOwnerKey))
++  rememberContext(uri.toString(), {
++    ...context,
++    filePath,
++    fileId,
++    readOnly: context.readOnly || relative === filePath
++  })
++  scheduleEditorLineReveal(
++    useAppStore.getState,
++    filePath,
++    range.startLineNumber,
++    range.startColumn,
++    fileId
++  )
++}
++
++export function installProviders(monaco: typeof Monaco, registration: ProviderRegistration): void {
++  installLspEditingProviders(monaco, registration)
++  installLspLenses(monaco, registration, async (model, position, result) => {
++    const refs = await loadLocations(monaco, locations(monaco, model, result))
++    // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: Monaco registers this command service with executeCommand.
++    const commands = StandaloneServices.get(ICommandService) as {
++      executeCommand: (id: string, ...args: unknown[]) => Promise<unknown>
++    }
++    await commands.executeCommand('editor.action.showReferences', model.uri, position, refs)
++  })
++  const definition = async (
++    model: Monaco.editor.ITextModel,
++    position: Monaco.IPosition,
++    token: Monaco.CancellationToken,
++    method: string
++  ): Promise<Definition[]> =>
++    loadLocations(
++      monaco,
++      locations(monaco, model, await query<Location | Location[]>(model, method, position, token))
++    )
++  registration.disposables.push(
++    monaco.languages.registerDefinitionProvider(registration.languageId, {
++      provideDefinition: (model, position, token) =>
++        definition(model, position, token, 'definition')
++    })
++  )
++  registration.disposables.push(
++    monaco.languages.registerTypeDefinitionProvider(registration.languageId, {
++      provideTypeDefinition: (model, position, token) =>
++        definition(model, position, token, 'typeDefinition')
++    })
++  )
++  registration.disposables.push(
++    monaco.languages.registerDeclarationProvider(registration.languageId, {
++      provideDeclaration: (model, position, token) =>
++        definition(model, position, token, 'declaration')
++    })
++  )
++  registration.disposables.push(
++    monaco.languages.registerImplementationProvider(registration.languageId, {
++      provideImplementation: (model, position, token) =>
++        definition(model, position, token, 'implementation')
++    })
++  )
++  registration.disposables.push(
++    monaco.languages.registerReferenceProvider(registration.languageId, {
++      provideReferences: (model, position, _context, token) =>
++        definition(model, position, token, 'references')
++    })
++  )
++  registration.disposables.push(
++    monaco.languages.registerHoverProvider(registration.languageId, {
++      provideHover: async (model, position, token) => {
++        const result = await query<{
++          contents:
++            | string
++            | { value: string; language?: string }
++            | (string | { value: string; language?: string })[]
++          range?: Range
++        }>(model, 'hover', position, token)
++        if (!result) {
++          return null
++        }
++        const values = Array.isArray(result.contents) ? result.contents : [result.contents]
++        return {
++          contents: values.map((value) => ({
++            value:
++              typeof value === 'string'
++                ? value
++                : value.language
++                  ? `\`\`\`${value.language}\n${value.value}\n\`\`\``
++                  : value.value,
++            isTrusted: false
++          })),
++          ...(result.range ? { range: toRange(result.range) } : {})
++        }
++      }
++    })
++  )
++  registration.disposables.push(
++    monaco.editor.registerEditorOpener({
++      openCodeEditor: async (_source, resource, selection) => {
++        const context = contextAt(resource.toString())
++        if (
++          !context ||
++          context.languageId !== registration.languageId ||
++          !languagePlugin(context) ||
++          contextAt(_source.getModel()?.uri.toString() ?? '')?.identity !== context.identity
++        ) {
++          return false
++        }
++        const range =
++          selection && 'startLineNumber' in selection
++            ? selection
++            : {
++                startLineNumber: selection?.lineNumber ?? 1,
++                startColumn: selection?.column ?? 1,
++                endLineNumber: selection?.lineNumber ?? 1,
++                endColumn: selection?.column ?? 1
++              }
++        await openLocation(monaco, context, context.filePath, range)
++        return true
++      }
++    })
++  )
++}
+diff --git a/src/renderer/src/components/editor/monaco/monaco-lsp-previews.ts b/src/renderer/src/components/editor/monaco/monaco-lsp-previews.ts
+new file mode 100644
+index 00000000..71dfe918
+--- /dev/null
++++ b/src/renderer/src/components/editor/monaco/monaco-lsp-previews.ts
+@@ -0,0 +1,56 @@
++import type * as Monaco from 'monaco-editor'
++import { useAppStore } from '@/store/index'
++import { contextAt, trackModel } from './monaco-lsp-session'
++type Definition = Monaco.languages.Location
++const previews = new Set<Monaco.editor.ITextModel>()
++
++export async function loadLocations(
++  monaco: typeof Monaco,
++  result: Definition[]
++): Promise<Definition[]> {
++  await Promise.all(
++    [...new Map(result.map((location) => [location.uri.toString(), location.uri])).values()].map(
++      async (uri) => {
++        if (monaco.editor.getModel(uri)) {
++          return
++        }
++        const context = contextAt(uri.toString())
++        if (!context) {
++          return
++        }
++        try {
++          const file = await window.api.fs.readFile({ filePath: context.filePath })
++          if (!file.isBinary && !monaco.editor.getModel(uri)) {
++            const model = monaco.editor.createModel(file.content, context.languageId, uri)
++            previews.add(model)
++            trackModel(model)
++          }
++        } catch {
++          /* Unavailable previews still support navigation. */
++        }
++      }
++    )
++  )
++  return result
++}
++
++export function releasePreviews(): void {
++  for (const model of previews) {
++    if (model.isDisposed()) {
++      previews.delete(model)
++      continue
++    }
++    const context = contextAt(model.uri.toString())
++    if (
++      !model.isAttachedToEditor() &&
++      !useAppStore
++        .getState()
++        .openFiles.some(
++          (file) => file.filePath === context?.filePath && file.worktreeId === context?.worktreeId
++        )
++    ) {
++      model.dispose()
++      previews.delete(model)
++    }
++  }
++}
+diff --git a/src/renderer/src/components/editor/monaco/monaco-lsp-protocol.ts b/src/renderer/src/components/editor/monaco/monaco-lsp-protocol.ts
+new file mode 100644
+index 00000000..79b3cdef
+--- /dev/null
++++ b/src/renderer/src/components/editor/monaco/monaco-lsp-protocol.ts
+@@ -0,0 +1,76 @@
++import type * as Monaco from 'monaco-editor'
++import type { WorkspaceEdit } from './monaco-lsp-workspace-edits'
++import type { Range } from './monaco-lsp-session'
++export type TextEdit = { range: Range; newText: string }
++export type Markup = string | { value: string; kind?: string }
++export const toMonacoRange = (range: Range): Monaco.IRange => ({
++  startLineNumber: range.start.line + 1,
++  startColumn: range.start.character + 1,
++  endLineNumber: range.end.line + 1,
++  endColumn: range.end.character + 1
++})
++export const lspRange = (range: Monaco.IRange): Range => ({
++  start: { line: range.startLineNumber - 1, character: range.startColumn - 1 },
++  end: { line: range.endLineNumber - 1, character: range.endColumn - 1 }
++})
++export const markdown = (value?: Markup): Monaco.IMarkdownString | undefined =>
++  value ? { value: typeof value === 'string' ? value : value.value, isTrusted: false } : undefined
++export const edit = (value: TextEdit): Monaco.languages.TextEdit => ({
++  range: toMonacoRange(value.range),
++  text: value.newText
++})
++
++export function configureLspEditor(editor: Monaco.editor.IStandaloneCodeEditor): () => void {
++  const options = editor.getRawOptions()
++  const decorations = options.renderValidationDecorations ?? 'editable'
++  const semantic = options['semanticHighlighting.enabled'] ?? 'configuredByTheme'
++  editor.updateOptions({ renderValidationDecorations: 'on', 'semanticHighlighting.enabled': true })
++  return () => {
++    editor.updateOptions({
++      renderValidationDecorations: decorations,
++      'semanticHighlighting.enabled': semantic
++    })
++  }
++}
++
++export function workspaceRelativePath(root: string, file: string): string | null {
++  const normalized = (value: string): string => {
++    const slashes = value.replaceAll('\\', '/')
++    return /^[A-Za-z]:/.test(slashes) ? slashes.toLowerCase() : slashes
++  }
++  const base = normalized(root).replace(/\/$/, '')
++  const target = normalized(file)
++  return !file.includes('\0') &&
++    !target.split('/').includes('.') &&
++    target.startsWith(`${base}/`) &&
++    !target
++      .slice(base.length + 1)
++      .split('/')
++      .includes('..')
++    ? file.slice(base.length + 1)
++    : null
++}
++export type Completion = {
++  label: string
++  labelDetails?: { detail?: string; description?: string }
++  kind?: number
++  detail?: string
++  documentation?: Markup
++  insertText?: string
++  insertTextFormat?: number
++  textEdit?: TextEdit & { insert?: Range; replace?: Range }
++  additionalTextEdits?: TextEdit[]
++  sortText?: string
++  filterText?: string
++  preselect?: boolean
++  commitCharacters?: string[]
++  tags?: number[]
++}
++export type Action = {
++  title: string
++  kind?: string
++  edit?: WorkspaceEdit
++  disabled?: { reason: string }
++  isPreferred?: boolean
++  command?: unknown
++}
+diff --git a/src/renderer/src/components/editor/monaco/monaco-lsp-provider.test.ts b/src/renderer/src/components/editor/monaco/monaco-lsp-provider.test.ts
+new file mode 100644
+index 00000000..b17b569c
+--- /dev/null
++++ b/src/renderer/src/components/editor/monaco/monaco-lsp-provider.test.ts
+@@ -0,0 +1,91 @@
++import { expect, it } from 'vitest'
++import {
++  providerFor,
++  sameSession,
++  describeProvider,
++  acquireRegistration
++} from './monaco-lsp-provider'
++import { workspaceRelativePath } from './monaco-lsp-protocol'
++
++function plugin(language: string): Parameters<typeof providerFor>[0][number] {
++  return {
++    pluginKey: `example.${language}`,
++    version: '1.0.0',
++    consentFingerprint: 'approved',
++    execution: 'trusted-worker',
++    hasWorker: true,
++    status: 'idle',
++    needsReconsent: false,
++    capabilities: [{ kind: 'workspace:read', description: 'Read' }],
++    commands: [
++      {
++        id: `orca.language.v1.${language}`,
++        context: 'workspace',
++        handler: { type: 'worker' },
++        title: 'Language tools',
++        keybindings: []
++      }
++    ]
++  }
++}
++
++it('never routes unsaved text to ambiguous, unapproved or unrelated workers', () => {
++  const first = plugin('python')
++  const second = plugin('go')
++  const provider = providerFor([first, second], 'python')!
++  expect(provider.pluginKey).toBe('example.python')
++  expect(providerFor([first, { ...first, pluginKey: 'other.python' }], 'python')).toBeUndefined()
++  expect(providerFor([{ ...first, needsReconsent: true }], 'python')).toBeUndefined()
++  expect(providerFor([{ ...first, status: 'disabled' }], 'python')).toBeUndefined()
++  expect(providerFor([{ ...first, capabilities: [] }], 'python')).toBeUndefined()
++  expect(describeProvider(provider, { protocol: 1, languageId: 'go' })).toBeUndefined()
++  expect(describeProvider(provider, { protocol: 2, languageId: 'python' })).toBeUndefined()
++  const session = {
++    ...provider,
++    worktreeId: 'a',
++    workspaceRoot: '/project',
++    modelOwnerKey: 'local',
++    readOnly: true
++  }
++  expect(sameSession(session, { ...session })).toBe(true)
++  for (const changes of [
++    { languageId: 'go' },
++    { identity: 'other' },
++    { modelOwnerKey: 'other' },
++    { worktreeId: 'b' },
++    { workspaceRoot: '/other' },
++    { readOnly: false }
++  ]) {
++    expect(sameSession(session, { ...session, ...changes })).toBe(false)
++  }
++})
++
++it('keeps registrations alive until the final editor releases its lease', () => {
++  const provider = providerFor([plugin('go')], 'go')!
++  const registration = describeProvider(provider, { languageId: 'go', protocol: 1 })!
++  let active = 0
++  const lease = () =>
++    acquireRegistration(registration, (r) => {
++      active++
++      r.disposables.push({
++        dispose() {
++          active--
++        }
++      })
++    })
++  const a = lease()
++  const b = lease()
++  expect(active).toBe(1)
++  a()
++  a()
++  expect(active).toBe(1)
++  b()
++  expect(active).toBe(0)
++})
++
++it('rejects traversal and sibling paths for edits, including Windows separators', () => {
++  expect(workspaceRelativePath('/repo', '/repo2/file.go')).toBeNull()
++  expect(workspaceRelativePath('/repo', '/repo/../outside.go')).toBeNull()
++  expect(workspaceRelativePath('C:/repo', 'C:\\repo\\..\\outside.go')).toBeNull()
++  expect(workspaceRelativePath('C:/Repo', 'c:/repo/src/main.go')).toBe('src/main.go')
++})
+diff --git a/src/renderer/src/components/editor/monaco/monaco-lsp-provider.ts b/src/renderer/src/components/editor/monaco/monaco-lsp-provider.ts
+new file mode 100644
+index 00000000..c5ef045f
+--- /dev/null
++++ b/src/renderer/src/components/editor/monaco/monaco-lsp-provider.ts
+@@ -0,0 +1,153 @@
++import type { PluginHostListEntry } from '../../../../../shared/plugins/plugin-list-entry'
++import type { IDisposable } from 'monaco-editor'
++
++type Candidate = Pick<
++  PluginHostListEntry,
++  | 'pluginKey'
++  | 'status'
++  | 'execution'
++  | 'hasWorker'
++  | 'needsReconsent'
++  | 'capabilities'
++  | 'commands'
++  | 'version'
++  | 'consentFingerprint'
++  | 'devChangeCount'
++  | 'blockedByKillList'
++  | 'source'
++>
++export type LanguageProvider = {
++  identity: string
++  languageId: string
++  commandId: string
++  pluginKey: string
++}
++
++export function providerFor(
++  plugins: readonly Candidate[],
++  languageId: string
++): LanguageProvider | undefined {
++  if (!/^[a-z0-9]+(?:[-_.][a-z0-9]+)*$/.test(languageId)) {
++    return undefined
++  }
++  const commandId = `orca.language.v1.${languageId}`
++  const matches = plugins.filter(
++    (p) =>
++      p.hasWorker &&
++      p.execution === 'trusted-worker' &&
++      !p.needsReconsent &&
++      !p.blockedByKillList &&
++      (p.status === 'running' || p.status === 'idle') &&
++      p.capabilities.some((c) => c.kind === 'workspace:read') &&
++      p.commands.some(
++        (c) =>
++          c.id === commandId &&
++          c.context === 'workspace' &&
++          c.handler.type === 'worker' &&
++          !c.replaces
++      )
++  )
++  // Never choose a recipient for unsaved buffers by installation order.
++  if (matches.length !== 1) {
++    return undefined
++  }
++  const p = matches[0]
++  const identity = JSON.stringify([
++    p.pluginKey,
++    commandId,
++    p.version,
++    p.consentFingerprint,
++    p.source?.contentHash,
++    p.devChangeCount
++  ])
++  return { identity, languageId, commandId, pluginKey: p.pluginKey }
++}
++
++type Session = Pick<LanguageProvider, 'identity' | 'languageId'> & {
++  worktreeId: string
++  workspaceRoot: string
++  modelOwnerKey: string
++  readOnly: boolean
++}
++export function sameSession(a: Session, b?: Session): boolean {
++  return (
++    !!b &&
++    a.identity === b.identity &&
++    a.languageId === b.languageId &&
++    a.worktreeId === b.worktreeId &&
++    a.workspaceRoot === b.workspaceRoot &&
++    a.modelOwnerKey === b.modelOwnerKey &&
++    a.readOnly === b.readOnly
++  )
++}
++
++export type ProviderRegistration = LanguageProvider & {
++  completion: string[]
++  signature: string[]
++  retrigger: string[]
++  format: string[]
++  disposables: IDisposable[]
++}
++
++function characters(value: unknown): string[] {
++  return Array.isArray(value)
++    ? value
++        .filter((item): item is string => typeof item === 'string' && item.length === 1)
++        .slice(0, 32)
++    : []
++}
++
++export function describeProvider(
++  provider: LanguageProvider,
++  value: unknown
++): ProviderRegistration | undefined {
++  if (
++    !value ||
++    typeof value !== 'object' ||
++    !('protocol' in value) ||
++    value.protocol !== 1 ||
++    !('languageId' in value) ||
++    value.languageId !== provider.languageId
++  ) {
++    return undefined
++  }
++  return {
++    ...provider,
++    disposables: [],
++    completion: characters('completion' in value && value.completion),
++    signature: characters('signature' in value && value.signature),
++    retrigger: characters('retrigger' in value && value.retrigger),
++    format: characters('format' in value && value.format)
++  }
++}
++
++const registrations = new Map<string, { references: number; registration: ProviderRegistration }>()
++export function acquireRegistration(
++  provider: ProviderRegistration,
++  install: (registration: ProviderRegistration) => void
++): () => void {
++  let entry = registrations.get(provider.identity)
++  if (!entry) {
++    try {
++      install(provider)
++    } catch (error) {
++      provider.disposables.forEach((item) => item.dispose())
++      throw error
++    }
++    entry = { references: 0, registration: provider }
++    registrations.set(provider.identity, entry)
++  }
++  const active = entry
++  active.references++
++  let released = false
++  return () => {
++    if (released) {
++      return
++    }
++    released = true
++    if (--active.references === 0) {
++      registrations.delete(provider.identity)
++      active.registration.disposables.forEach((item) => item.dispose())
++    }
++  }
++}
+diff --git a/src/renderer/src/components/editor/monaco/monaco-lsp-session.ts b/src/renderer/src/components/editor/monaco/monaco-lsp-session.ts
+new file mode 100644
+index 00000000..5fabdb77
+--- /dev/null
++++ b/src/renderer/src/components/editor/monaco/monaco-lsp-session.ts
+@@ -0,0 +1,274 @@
++import { resolveWorkspaceDirectory } from '@/lib/workspace/paths/workspace-directory'
++import { getKnownExecutionHostIdForWorktree } from '@/lib/workspace/ownership/worktree-runtime-owner'
++import { getModelText } from '../model-lifetime/buffer-text/monaco-model-file-text'
++import { providerFor, sameSession, type LanguageProvider } from './monaco-lsp-provider'
++import { appStoreActions } from '@/store/actions'
++import { workspaceRelativePath } from './monaco-lsp-protocol'
++import type * as Monaco from 'monaco-editor'
++import { getDiskBaselineSignature } from '../../../../../shared/file-write/disk-baseline-signature'
++import { toast } from 'sonner'
++import { translate } from '@/i18n/i18n'
++import { useAppStore } from '@/store/index'
++import { usePluginPanelsStore } from '@/store/plugins/catalog/plugin-contribution-catalog'
++import { createNonSecureContextUuid } from '../../../../../shared/identifiers/non-secure-context-uuid'
++
++type Position = { line: number; character: number }
++export type Range = { start: Position; end: Position }
++export type Location = {
++  uri?: string
++  range?: Range
++  targetUri?: string
++  targetSelectionRange?: Range
++  targetRange?: Range
++}
++export type CallItem = {
++  name: string
++  uri: string
++  selectionRange: Range
++  range: Range
++  data?: unknown
++}
++export type LanguageContext = LanguageProvider & {
++  filePath: string
++  fileId: string
++  worktreeId: string
++  workspaceRoot: string
++  modelOwnerKey: string
++  readOnly: boolean
++}
++const failed = new WeakSet<LanguageContext>()
++const contexts = new Map<string, Map<string, LanguageContext>>()
++export function contextAt(uri: string): LanguageContext | undefined {
++  const entries = contexts.get(uri)
++  const active = useAppStore.getState().activeWorktreeId
++  return (
++    (active ? entries?.get(active) : undefined) ??
++    (entries?.size === 1 ? entries.values().next().value : undefined)
++  )
++}
++export function rememberContext(uri: string, context: LanguageContext): void {
++  let entries = contexts.get(uri)
++  if (!entries) {
++    entries = new Map()
++    contexts.set(uri, entries)
++  }
++  entries.set(context.worktreeId, context)
++}
++const windowId = createNonSecureContextUuid()
++const modelSubscriptions = new WeakSet<Monaco.editor.ITextModel>()
++const liveModels = new Set<Monaco.editor.ITextModel>()
++
++export function languagePlugin(context: LanguageContext): string | undefined {
++  const state = useAppStore.getState()
++  if (
++    getKnownExecutionHostIdForWorktree(state, context.worktreeId) !== 'local' ||
++    resolveWorkspaceDirectory(state, context.worktreeId, 'local') !== context.workspaceRoot
++  ) {
++    return undefined
++  }
++  const current = providerFor(usePluginPanelsStore.getState().plugins, context.languageId)
++  return current?.identity === context.identity ? current.pluginKey : undefined
++}
++
++export function trackModel(model: Monaco.editor.ITextModel): void {
++  if (modelSubscriptions.has(model)) {
++    return
++  }
++  modelSubscriptions.add(model)
++  liveModels.add(model)
++  let pending: ReturnType<typeof setTimeout> | undefined
++  const changes = model.onDidChangeContent(() => {
++    if (!model.isAttachedToEditor()) {
++      for (const context of contexts.get(model.uri.toString())?.values() ?? []) {
++        const state = useAppStore.getState()
++        if (
++          !context.readOnly &&
++          state.openFiles.some(
++            (file) =>
++              file.id === context.fileId &&
++              file.filePath === context.filePath &&
++              file.worktreeId === context.worktreeId &&
++              !file.readOnly
++          )
++        ) {
++          const text = getModelText(model)
++          const file = state.openFiles.find((candidate) => candidate.id === context.fileId)
++          const clean = file?.lastKnownDiskSignature === getDiskBaselineSignature(text)
++          if (clean) {
++            appStoreActions.clearEditorDraft(context.fileId)
++          } else {
++            appStoreActions.setEditorDraft(context.fileId, text)
++          }
++          appStoreActions.markFileDirty(context.fileId, !clean)
++        }
++      }
++    }
++    clearTimeout(pending)
++    pending = setTimeout(() => {
++      void query(model, 'sync')
++    }, 150)
++  })
++  const close = (): void => {
++    clearTimeout(pending)
++    for (const context of contexts.get(model.uri.toString())?.values() ?? []) {
++      const pluginKey = languagePlugin(context)
++      if (pluginKey) {
++        void window.api.plugins
++          .invokeCommand({
++            pluginKey,
++            commandId: context.commandId,
++            args: {
++              protocol: 1,
++              languageId: context.languageId,
++              workspaceId: context.worktreeId,
++              workspaceRoot: context.workspaceRoot,
++              windowId,
++              filePath: context.filePath,
++              text: '',
++              readOnly: context.readOnly,
++              method: 'close'
++            }
++          })
++          .catch(() => {})
++      }
++    }
++    contexts.delete(model.uri.toString())
++  }
++  const language = model.onDidChangeLanguage(close)
++  model.onWillDispose(() => {
++    close()
++    changes.dispose()
++    language.dispose()
++    liveModels.delete(model)
++  })
++}
++
++export async function query<T>(
++  model: Monaco.editor.ITextModel,
++  method: string,
++  position?: Monaco.IPosition,
++  token?: Monaco.CancellationToken,
++  extra: Record<string, unknown> = {}
++): Promise<T | null> {
++  const context = contextAt(model.uri.toString())
++  const pluginKey = context && languagePlugin(context)
++  if (
++    !context ||
++    model.getLanguageId() !== context.languageId ||
++    !pluginKey ||
++    token?.isCancellationRequested ||
++    model.isDisposed()
++  ) {
++    return null
++  }
++  const version = model.getVersionId()
++  const workspaceVersions = new Map(
++    [...liveModels]
++      .filter((candidate) => !candidate.isDisposed())
++      .map((candidate) => [candidate, candidate.getVersionId()])
++  )
++  try {
++    const args = {
++      protocol: 1,
++      languageId: context.languageId,
++      workspaceId: context.worktreeId,
++      workspaceRoot: context.workspaceRoot,
++      windowId,
++      filePath: context.filePath,
++      text: model.getValue(),
++      readOnly: context.readOnly,
++      method,
++      ...(position
++        ? { position: { line: position.lineNumber - 1, character: position.column - 1 } }
++        : {}),
++      ...extra
++    }
++    let result: unknown
++    const deadline = Date.now() + 120000
++    do {
++      if (
++        token?.isCancellationRequested ||
++        model.isDisposed() ||
++        model.getLanguageId() !== context.languageId ||
++        model.getVersionId() !== version ||
++        contextAt(model.uri.toString()) !== context ||
++        languagePlugin(context) !== pluginKey
++      ) {
++        return null
++      }
++      if (!['sync', 'close', 'diagnostics', 'capabilities', 'save'].includes(method)) {
++        Object.assign(args, {
++          documents: [...liveModels]
++            .filter(
++              (candidate) =>
++                !candidate.isDisposed() &&
++                candidate !== model &&
++                candidate.getLanguageId() === context.languageId &&
++                sameSession(context, contextAt(candidate.uri.toString()))
++            )
++            .map((candidate) => ({
++              filePath: contextAt(candidate.uri.toString())!.filePath,
++              text: candidate.getValue()
++            }))
++            .filter(
++              (document) => workspaceRelativePath(context.workspaceRoot, document.filePath) !== null
++            )
++        })
++      }
++      result = await window.api.plugins.invokeCommand({
++        pluginKey,
++        commandId: context.commandId,
++        args
++      })
++      if (!(result && typeof result === 'object' && 'pending' in result)) {
++        break
++      }
++      if (method !== 'diagnostics') {
++        toast.info(translate('editorLanguage.indexing', 'Indexing workspace…'), {
++          id: `language-index-${context.languageId}`
++        })
++      }
++      await new Promise((resolve) => setTimeout(resolve, 500))
++    } while (Date.now() < deadline)
++    toast.dismiss(`language-index-${context.languageId}`)
++    if (result && typeof result === 'object' && 'pending' in result) {
++      throw new Error('Indexing timed out')
++    }
++    if (
++      ['rename', 'codeActionResolve', 'codeActions'].includes(method) &&
++      ([...workspaceVersions].some(
++        ([candidate, revision]) => candidate.isDisposed() || candidate.getVersionId() !== revision
++      ) ||
++        [...liveModels].some((candidate) => !workspaceVersions.has(candidate)))
++    ) {
++      return null
++    }
++    if (method === 'diagnostics') {
++      failed.delete(context)
++    }
++    return !token?.isCancellationRequested &&
++      !model.isDisposed() &&
++      model.getLanguageId() === context.languageId &&
++      model.getVersionId() === version &&
++      contextAt(model.uri.toString()) === context &&
++      languagePlugin(context) === pluginKey
++      ? // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: the approved worker returns the LSP response for this method.
++        (result as T)
++      : null
++  } catch (error) {
++    if (
++      method !== 'close' &&
++      !token?.isCancellationRequested &&
++      !model.isDisposed() &&
++      contextAt(model.uri.toString()) === context &&
++      (!['sync', 'diagnostics'].includes(method) || !failed.has(context))
++    ) {
++      failed.add(context)
++      toast.error(translate('editorLanguage.queryFailed', 'Language service request failed'), {
++        description: error instanceof Error ? error.message : String(error),
++        id: `language-query-${context.languageId}`
++      })
++    }
++    return null
++  }
++}
+diff --git a/src/renderer/src/components/editor/monaco/monaco-lsp-workspace-edits.ts b/src/renderer/src/components/editor/monaco/monaco-lsp-workspace-edits.ts
+new file mode 100644
+index 00000000..a4651bdb
+--- /dev/null
++++ b/src/renderer/src/components/editor/monaco/monaco-lsp-workspace-edits.ts
+@@ -0,0 +1,177 @@
++import { detectLanguage } from '../../../../../shared/editor-language/editor-language-detect'
++import { getModelText } from '../model-lifetime/buffer-text/monaco-model-file-text'
++import { appStoreActions } from '@/store/actions'
++import { groupLspEdits } from './monaco-lsp-bulk-edits'
++import type * as Monaco from 'monaco-editor'
++import { useAppStore } from '@/store/index'
++import { getDiskBaselineSignature } from '../../../../../shared/file-write/disk-baseline-signature'
++import { toEditorModelUri } from '../model-lifetime/identity/editor-model-uri'
++import {
++  languagePlugin,
++  contextAt,
++  rememberContext,
++  trackModel,
++  type Range
++} from './monaco-lsp-session'
++import { toMonacoRange, workspaceRelativePath } from './monaco-lsp-protocol'
++type TextEdit = { range: Range; newText: string }
++const edit = (value: TextEdit): Monaco.languages.TextEdit => ({
++  range: toMonacoRange(value.range),
++  text: value.newText
++})
++export type WorkspaceEdit = {
++  changes?: Record<string, TextEdit[]>
++  documentChanges?: {
++    textDocument?: { uri: string; version?: number | null }
++    edits?: TextEdit[]
++    kind?: string
++  }[]
++}
++export const writable = (model: Monaco.editor.ITextModel): boolean => {
++  const context = contextAt(model.uri.toString())
++  return (
++    !!context &&
++    !!languagePlugin(context) &&
++    model.getLanguageId() === context.languageId &&
++    !context.readOnly &&
++    !useAppStore
++      .getState()
++      .openFiles.some(
++        (file) =>
++          file.filePath === context.filePath &&
++          file.worktreeId === context.worktreeId &&
++          file.readOnly
++      )
++  )
++}
++
++export async function workspaceEdit(
++  monaco: typeof Monaco,
++  model: Monaco.editor.ITextModel,
++  value?: WorkspaceEdit
++): Promise<Monaco.languages.WorkspaceEdit | undefined> {
++  if (!value || !writable(model)) {
++    return undefined
++  }
++  const versions = new Map(
++    monaco.editor.getModels().map((candidate) => [candidate, candidate.getVersionId()])
++  )
++  const validate = (): void => {
++    if (
++      !writable(model) ||
++      contextAt(model.uri.toString()) !== context ||
++      [...versions].some(
++        ([candidate, version]) => candidate.isDisposed() || candidate.getVersionId() !== version
++      )
++    ) {
++      throw new Error('Document changed during edit')
++    }
++  }
++  const context = contextAt(model.uri.toString())!
++  const changes = [
++    ...Object.entries(value.changes ?? {}).map(([uri, edits]) => ({
++      textDocument: { uri },
++      edits
++    })),
++    ...(value.documentChanges ?? [])
++  ]
++  if (
++    changes.some(
++      (change) => ('kind' in change && change.kind) || !change.textDocument || !change.edits
++    )
++  ) {
++    throw new Error('File operations are unsupported')
++  }
++  const entries = changes.map((change) => {
++    const resource = monaco.Uri.parse(change.textDocument!.uri)
++    const filePath = resource.fsPath
++    if (
++      resource.scheme !== 'file' ||
++      resource.authority ||
++      resource.fragment ||
++      resource.query ||
++      detectLanguage(filePath) !== context.languageId ||
++      workspaceRelativePath(context.workspaceRoot, filePath) === null
++    ) {
++      throw new Error('Invalid workspace edit target')
++    }
++    const uri = monaco.Uri.parse(toEditorModelUri(filePath, context.modelOwnerKey))
++    if (
++      useAppStore.getState().openFiles.some((file) => file.filePath === filePath && file.readOnly)
++    ) {
++      throw new Error('Read-only edit target')
++    }
++    return { change, filePath, uri }
++  })
++  const edits: Monaco.languages.IWorkspaceTextEdit[] = []
++  for (const { change, filePath, uri } of entries) {
++    let target = monaco.editor.getModel(uri)
++    let diskSignature: string | undefined
++    const file = useAppStore
++      .getState()
++      .openFiles.find(
++        (candidate) =>
++          candidate.filePath === filePath && candidate.worktreeId === context.worktreeId
++      )
++    if (target && target.getLanguageId() !== context.languageId) {
++      throw new Error('Language mismatch')
++    }
++    if (!target || !file?.lastKnownDiskSignature) {
++      const loaded = await window.api.fs.readFile({ filePath })
++      if (loaded.isBinary) {
++        throw new Error('Expected a text file')
++      }
++      validate()
++      if (!target && monaco.editor.getModel(uri)) {
++        throw new Error('Edit target changed while loading')
++      }
++      if (target && getModelText(target) !== loaded.content) {
++        throw new Error('Edit target differs from disk')
++      }
++      target =
++        monaco.editor.getModel(uri) ??
++        monaco.editor.createModel(loaded.content, context.languageId, uri)
++      diskSignature = getDiskBaselineSignature(loaded.content)
++    }
++    if (!writable(model)) {
++      throw new Error('Edit target became read-only')
++    }
++    const expectedVersion = target.getVersionId()
++    versions.set(target, expectedVersion)
++    const fileId = await appStoreActions.openFile(
++      {
++        filePath,
++        relativePath: workspaceRelativePath(context.workspaceRoot, filePath)!,
++        worktreeId: context.worktreeId,
++        language: context.languageId,
++        mode: 'edit',
++        runtimeEnvironmentId: null
++      },
++      { focusEditor: false, selection: 'none', suppressActiveRuntimeFallback: true }
++    )
++    validate()
++    if (
++      !fileId ||
++      target.isDisposed() ||
++      useAppStore.getState().openFiles.some((f) => f.filePath === filePath && f.readOnly)
++    ) {
++      throw new Error('Could not open edit target')
++    }
++    if (diskSignature) {
++      appStoreActions.setLastKnownDiskSignature(fileId, diskSignature)
++    }
++    if (target !== model) {
++      rememberContext(uri.toString(), { ...context, filePath, fileId })
++    }
++    trackModel(target)
++    edits.push(
++      ...change.edits!.map((value) => ({
++        resource: uri,
++        textEdit: edit(value),
++        versionId: expectedVersion
++      }))
++    )
++  }
++  validate()
++  return groupLspEdits(monaco, { edits })
++}
+diff --git a/src/renderer/src/components/editor/monaco/monaco-lsp-workspace-symbols.ts b/src/renderer/src/components/editor/monaco/monaco-lsp-workspace-symbols.ts
+new file mode 100644
+index 00000000..3d67755c
+--- /dev/null
++++ b/src/renderer/src/components/editor/monaco/monaco-lsp-workspace-symbols.ts
+@@ -0,0 +1,81 @@
++import type * as Monaco from 'monaco-editor'
++import { StandaloneServices } from 'monaco-editor/esm/vs/editor/standalone/browser/standaloneServices.js'
++import { IQuickInputService } from 'monaco-editor/esm/vs/platform/quickinput/common/quickInput.js'
++import { query, type Location } from './monaco-lsp-session'
++import { translate } from '@/i18n/i18n'
++
++type Symbol = { name: string; containerName?: string; location: Location }
++type Item = { label: string; description?: string; symbol: Symbol }
++type Picker = {
++  placeholder: string
++  busy: boolean
++  items: Item[]
++  selectedItems: Item[]
++  onDidChangeValue: (listener: (value: string) => void) => Monaco.IDisposable
++  onDidAccept: (listener: () => void) => Monaco.IDisposable
++  onDidHide: (listener: () => void) => Monaco.IDisposable
++  show: () => void
++  hide: () => void
++  dispose: () => void
++}
++export function installLspWorkspaceSymbols(
++  editor: Monaco.editor.IStandaloneCodeEditor,
++  show: (location: Location) => Promise<void>
++): Monaco.IDisposable {
++  return editor.addAction({
++    id: 'orca.language.workspaceSymbols',
++    label: translate('editorLanguage.workspaceSymbols', 'Search workspace symbols'),
++    contextMenuGroupId: 'navigation',
++    run: () => {
++      const model = editor.getModel()
++      if (!model) {
++        return
++      }
++      // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: Monaco registers the standalone quick input service.
++      const service = StandaloneServices.get(IQuickInputService) as {
++        createQuickPick: () => Picker
++      }
++      const picker = service.createQuickPick()
++      picker.placeholder = translate('editorLanguage.workspaceSymbols', 'Search workspace symbols')
++      let revision = 0
++      let timer: ReturnType<typeof setTimeout> | undefined
++      const load = (search: string): void => {
++        const current = ++revision
++        clearTimeout(timer)
++        picker.busy = true
++        timer = setTimeout(() => {
++          void query<Symbol[]>(model, 'workspaceSymbols', undefined, undefined, { search }).then(
++            (symbols) => {
++              if (current === revision) {
++                picker.items = (symbols ?? []).map((symbol) => ({
++                  label: symbol.name,
++                  description: symbol.containerName,
++                  symbol
++                }))
++                picker.busy = false
++              }
++            }
++          )
++        }, 200)
++      }
++      const subscriptions = [
++        picker.onDidChangeValue(load),
++        picker.onDidAccept(() => {
++          const selected = picker.selectedItems[0]
++          picker.hide()
++          if (selected) {
++            void show(selected.symbol.location)
++          }
++        }),
++        picker.onDidHide(() => {
++          revision++
++          clearTimeout(timer)
++          subscriptions.forEach((subscription) => subscription.dispose())
++          picker.dispose()
++        })
++      ]
++      picker.show()
++      load('')
++    }
++  })
++}
+diff --git a/src/renderer/src/components/editor/monaco/use-monaco-editor-mount.ts b/src/renderer/src/components/editor/monaco/use-monaco-editor-mount.ts
+index 34d0d811..514f1e5e 100644
+--- a/src/renderer/src/components/editor/monaco/use-monaco-editor-mount.ts
++++ b/src/renderer/src/components/editor/monaco/use-monaco-editor-mount.ts
+@@ -1,7 +1,7 @@
++import { bindLanguageEditor } from './monaco-lsp-language'
+ import { useCallback, useLayoutEffect, useRef } from 'react'
+ import type { OnMount } from '@monaco-editor/react'
+ import { useAppStore } from '@/store/index'
+-import { registerFileSearchSelectedTextProvider } from '@/lib/files/search/file-search-selection'
+ import { syncContentOnMount } from '../model-lifetime/buffer-text/monaco-content-sync'
+ import { getModelText } from '../model-lifetime/buffer-text/monaco-model-file-text'
+ import { toEditorModelUri } from '../model-lifetime/identity/editor-model-uri'
+@@ -155,22 +155,18 @@ export function useMonacoEditorMount(params: MonacoEditorMountParams): OnMount {
+       }
+ 
+       setupCopy(editorInstance, monaco, filePath, propsRef)
+-      unregisterFileSearchSelectionRef.current?.()
+-      unregisterFileSearchSelectionRef.current = registerFileSearchSelectedTextProvider(() => {
+-        if (!editorInstance.hasTextFocus()) {
+-          return null
+-        }
+-        const model = editorInstance.getModel()
+-        const selection = editorInstance.getSelection()
+-        if (!model || !selection || selection.isEmpty()) {
+-          return null
+-        }
+-        // Why: Monaco selections live in its text model, not the DOM selection API that app shortcuts read.
+-        return model.getValueInRange(selection)
+-      })
+-
++      const unbindLanguage = passiveMirror
++        ? undefined
++        : bindLanguageEditor(editorInstance, monaco, {
++            fileId,
++            filePath,
++            worktreeId,
++            modelOwnerKey,
++            readOnly: () => readOnlyRef.current
++          })
+       const { disposeInputBindings } = installMonacoEditorInputBindings({
+         editorInstance,
++        unregisterFileSearchSelectionRef,
+         worktreeId,
+         passiveMirror,
+         editorContainerRef,
+@@ -222,6 +218,7 @@ export function useMonacoEditorMount(params: MonacoEditorMountParams): OnMount {
+         if (markdownDocLinkDecorationsRef.current === markdownDocLinkDecorations) {
+           markdownDocLinkDecorationsRef.current = null
+         }
++        unbindLanguage?.()
+         uninstallE2EProbe()
+         editorRef.current = null
+         setMountedEditor(null)
+diff --git a/src/renderer/src/i18n/locales/en.json b/src/renderer/src/i18n/locales/en.json
+index 2dba9e50..13eef2ac 100644
+--- a/src/renderer/src/i18n/locales/en.json
++++ b/src/renderer/src/i18n/locales/en.json
+@@ -1,4 +1,17 @@
+ {
++  "editorLanguage": {
++    "workspaceSymbols": "Search workspace symbols",
++    "indexing": "Indexing workspace…",
++    "queryFailed": "Language service request failed",
++    "incoming": "Show callers",
++    "outgoing": "Show callees",
++    "noCalls": "No calls at this position",
++    "noResults": "No calls found",
++    "readOnly": "The document is read-only",
++    "cannotRename": "Cannot rename at this position",
++    "changed": "The document changed. Try again.",
++    "noEdits": "No edits available"
++  },
+   "queueBatch": {
+     "changed": "The queue changed. Check the latest messages and try again.",
+     "stopping": "Wait for the agent to stop before sending the queue.",
+diff --git a/src/renderer/src/i18n/locales/zh.json b/src/renderer/src/i18n/locales/zh.json
+index 861b4f55..17ee4126 100644
+--- a/src/renderer/src/i18n/locales/zh.json
++++ b/src/renderer/src/i18n/locales/zh.json
+@@ -1,4 +1,17 @@
+ {
++  "editorLanguage": {
++    "workspaceSymbols": "搜索工作区符号",
++    "indexing": "正在索引工作区…",
++    "queryFailed": "语言服务请求失败",
++    "incoming": "查看调用者",
++    "outgoing": "查看被调用函数",
++    "noCalls": "当前位置没有调用关系",
++    "noResults": "没有找到调用位置",
++    "readOnly": "此文档为只读",
++    "cannotRename": "当前位置不支持重命名",
++    "changed": "文档已更改，请重试。",
++    "noEdits": "没有可用的编辑"
++  },
+   "agentLaunch": {
+     "connectSsh": "连接到此工作区的 SSH 主机，然后重试",
+     "sshUnavailable": "此 SSH 主机无法启动终端会话。请在工作区中打开终端，并在那里启动智能体",

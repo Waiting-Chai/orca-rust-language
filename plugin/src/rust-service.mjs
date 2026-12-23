@@ -37,17 +37,24 @@ export class RustService {
       throw error
     })
     if (this.#disposed) throw new Error('Rust service disposed')
-    const key = JSON.stringify([input.windowId, root])
+    const sessionKey = readOnly => JSON.stringify([input.windowId, input.workspaceId, root, readOnly])
+    const external = !inside(root, file)
+    let key = sessionKey(input.readOnly !== false)
+    // A read-only dependency may belong to an editable workspace. Only reuse a
+    // running server that already returned this file as a navigation target.
+    if (external && input.readOnly && !(await this.#sessions.get(key))?.allowed.has(file)) {
+      key = sessionKey(false)
+    }
     let pending = this.#sessions.get(key)
     if (!pending && method === 'close') return { closed: true }
-    if (!inside(root, file) && !pending) throw new Error('Document outside allowed workspace')
+    if (external && !pending) throw new Error('Document outside allowed workspace')
     if (!pending) {
       pending = this.#start(root, input.readOnly !== false)
       this.#sessions.set(key, pending)
       pending.catch(() => { if (this.#sessions.get(key) === pending) this.#sessions.delete(key) })
     }
     const session = await pending
-    if (!inside(root, file) && !session.allowed.has(file)) throw new Error('Document outside allowed analysis paths')
+    if (external && !session.allowed.has(file)) throw new Error('Document outside allowed analysis paths')
     if (session.exited) {
       this.#sessions.delete(key)
       throw new Error('rust-analyzer exited; retry to restart')
@@ -190,8 +197,12 @@ export class RustService {
     connection.onNotification('experimental/serverStatus', params => { this.log(`Rust index: ${JSON.stringify(params)}`); if (params.quiescent) session.isIndexed = true })
     connection.onNotification('textDocument/publishDiagnostics', params => {
       const document = session.documents.get(params.uri)
-      if (!document || (params.version !== undefined && params.version !== document.version)) return
-      session.diagnostics.set(params.uri, { items: params.diagnostics, version: document.version })
+      if (!document || (params.version != null && params.version !== document.version)) return
+      // rustc can report the same lint after save. Keep its detailed message and hints.
+      const key = item => JSON.stringify([item.code, item.severity, item.range])
+      const compiled = new Set(params.diagnostics.filter(d => d.source === 'rustc' && d.code).map(key))
+      const items = params.diagnostics.filter(d => d.source !== 'rust-analyzer' || !compiled.has(key(d)))
+      session.diagnostics.set(params.uri, { items, version: document.version })
     })
     connection.onNotification(() => {})
     connection.listen()
@@ -222,7 +233,7 @@ export class RustService {
           rename: { prepareSupport: true }, codeAction: { dataSupport: true, resolveSupport: { properties: ['edit'] }, codeActionLiteralSupport: { codeActionKind: { valueSet: ['quickfix', 'refactor', 'refactor.extract', 'refactor.inline', 'refactor.rewrite', 'source', 'source.organizeImports'] } } },
           documentSymbol: { hierarchicalDocumentSymbolSupport: true }, foldingRange: { lineFoldingOnly: true }, inlayHint: {},
           semanticTokens: { requests: { full: true }, tokenTypes: ['namespace', 'type', 'class', 'enum', 'interface', 'struct', 'typeParameter', 'parameter', 'variable', 'property', 'enumMember', 'event', 'function', 'method', 'macro', 'keyword', 'modifier', 'comment', 'string', 'number', 'regexp', 'operator', 'decorator'], tokenModifiers: ['declaration', 'definition', 'readonly', 'static', 'deprecated', 'abstract', 'async', 'modification', 'documentation', 'defaultLibrary'], formats: ['relative'], multilineTokenSupport: true } } },
-        initializationOptions: config, clientInfo: { name: 'Orca Rust Language', version: '0.2.0' }
+        initializationOptions: config, clientInfo: { name: 'Orca Rust Language', version: '0.3.0' }
       }), 30000, () => child.kill())
       session.capabilities = initialized.capabilities
       await connection.sendNotification('initialized', {})
