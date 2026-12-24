@@ -1,82 +1,55 @@
-# rust-syntax
+# Rust Syntax for Orca
 
-**English** · [简体中文](README.zh-CN.md)
+[简体中文](README.zh-CN.md)
 
-Rust code intelligence for Orca’s built-in Monaco editor, powered by a local [rust-analyzer](https://github.com/rust-lang/rust-analyzer). Get diagnostics as you type, jump to definitions and rename symbols across files. Refactorings open as drafts with grouped undo. Review the changes before saving.
+Open a Rust file in **Orca Desktop 1.4.320 or later**. The **Rust** tab view uses CodeMirror 6 and your local rust-analyzer to show errors and warnings as you type. **Source** uses the built-in editor with a TextMate grammar. Both views ship in one plugin. No Orca patch or second app is required.
 
-**A compatible Orca host is required.** The [host patch](host-patch/orca-language-provider.patch) connects Monaco to language plugins. This repository defines the v1 interface. Stock Orca 1.4.318 cannot display these diagnostics by loading the plugin alone. The plugin retains the `rust.language.query` command for the earlier Orca Rust host.
+![Rust editor with an unused variable and a type error](images/rust-editor.png)
+
+## Install
+
+Use a local Rust toolchain managed by rustup. Run the following in a terminal with the Orca CLI installed.
+
+```sh
+rustup component add rust-analyzer rust-src
+orca plugin install Waiting-Chai/rust-syntax@feat/language-provider-v1
+```
+
+Review the plugin and run the approval command printed by Orca if you trust it. This branch includes the runtime files. To install from a clean checkout instead, use `orca plugin install .` from its root. Use one installation method to avoid duplicate editors.
 
 ## Try it
 
-Open a local Cargo workspace at the folder containing the root `Cargo.toml`. Open a Rust source file in the crate and wait for the initial index. In a scratch project, try these lines inside `fn main()`.
+1. Open a local Cargo project in Orca. Save any existing draft and reopen `src/main.rs`. Choose **Rust** in the tab's view switcher if **Source** is showing.
+2. In a scratch project, try the example below. Hover over a squiggle or click the counts in the editor footer. Completion is available with **Ctrl+Space**.
+3. Save to run the configured compiler check. Replace `"hello"` with `42` and prefix `unused_value` with an underscore to clear both issues.
 
 ```rust
-let unused_value = 42;
-missing_function();
+fn example() {
+    let unused_value = 42;
+}
+
+fn main() {
+    example();
+    let count: i32 = "hello";
+    let _ = count;
+}
 ```
 
-The unused variable should get a warning and the unresolved call an error. Hover over an underline to see the reason. A syntax error such as `pub dd() {}` at module scope should also appear before saving. Fix it with `pub fn dd() {}`. Saving can add compiler diagnostics from Cargo.
+## How it works
 
-| Action | macOS |
-| --- | --- |
-| Go to definition / find references | ⌘-click or F12 / Shift+F12 |
-| Inspect types and docs | Hover over a symbol |
-| Complete code / apply a quick fix | Control+Space / ⌘+. |
-| Rename across files | F2 |
-| Explore calls or search symbols | Right-click → **Show callers**, **Show callees** or **Search workspace symbols** |
-| Format the file | Right-click → **Format Document** |
+- The Rust editor adds live diagnostics, hover and basic completion. Orca manages the file buffer and saving. The Source view only receives highlighting. The plugin does not inject markers into Monaco.
+- Orca provides document text without a path. The worker matches the initial text against local Rust files in the focused workspace. Choose the correct path if several match. If a draft cannot be matched, save and retry. Hidden directories, symlinks, target, vendor and node_modules are skipped. Analysis is limited to 4 MiB per file and discovery to 100,000 directory entries.
+- Analysis requires a local Cargo project. Cargo uses locked, offline mode and a separate target directory. Missing dependencies or a missing or stale Cargo.lock can limit checks. Prepare the project using its usual Cargo workflow first. The Rust view requires isolated frames on desktop.
+- The approved Node worker runs with your user privileges. It requests workspace read access and its own settings. Only use it with trusted projects. Build scripts and procedural macros may execute project code. Plugin settings control both, save checks and the rust-analyzer executable. Read-only documents disable those checks, build scripts and macros.
 
-## Install from source
-
-Use Git, Node.js 24.16+ in the 24.x line, npm and rustup. The commands below target macOS. Run them from this checkout.
-
-### 1. Build the plugin
+## Verify a checkout
 
 ```sh
-rustup component add rust-analyzer rust-src rustfmt
 npm ci
+npm test
 npm run package
 ```
 
-The last line prints a new folder under `artifacts/rust-syntax-*`. Keep that folder for installation. It contains the manifest, bundled worker and dependency licenses. To verify the source, run `npm test`. To check the package with the Orca CLI, run `orca plugin validate <folder> --json` with the printed path.
+The last command prints a fresh installable folder. Run `orca plugin check` on that folder. The integration tests use real Cargo and rust-analyzer. Tested on macOS with Orca Desktop 1.4.320.
 
-### 2. Start a compatible host
-
-Skip this step if your host already includes the bridge. For a fresh checkout, install pnpm 12.18.0, Bun 1.5.0 and the [Orca build prerequisites](https://github.com/stablyai/orca/blob/aecfd83594b072f93a798908351281e77f2f3d45/docs/development.md). Use an unused sibling directory. The following commands start a separate development profile and leave the installed app intact.
-
-```sh
-host="$PWD/../orca-language-host"
-patch="$PWD/host-patch/orca-language-provider.patch"
-git clone https://github.com/stablyai/orca.git "$host"
-git -C "$host" checkout --detach aecfd83594b072f93a798908351281e77f2f3d45
-git -C "$host" apply --check "$patch"
-git -C "$host" apply "$patch"
-cd "$host"
-pnpm install --frozen-lockfile
-pnpm dev --worktree-profile
-```
-
-The patch also adds `docs/reference/plugin-language-providers.md` to the host checkout. It describes the `orca.language.v1.<languageId>` command, handshake, request fields and result types.
-
-### 3. Enable Rust Language
-
-In the patched window, go to **Settings → Plugins → Add plugin → From a folder**. Select the folder printed in step 1 and review the requested access. Enable **Rust Language** (plugin ID `rust-language`). Open a local Cargo workspace in this window.
-
-The trusted worker runs with your account’s privileges and receives unsaved Rust buffers. Only enable it for trusted code. The host needs exactly one approved provider for Rust. Disable competing providers if actions are missing.
-
-## Settings and troubleshooting
-
-| Setting | Default | Effect |
-| --- | --- | --- |
-| `serverPath` | `~/.cargo/bin/rust-analyzer` | Override with an absolute executable path. |
-| `checkOnSave` | On | Request Cargo checks on save. |
-| `buildScripts` | On | Analyze generated code from build scripts. |
-| `procMacro` | On | Expand procedural macros. |
-
-- **Only syntax colors** — Check that the patched window is active and the plugin is enabled there. Click **Rust** in the status bar to restart analysis. Start from a file inside the workspace.
-- **Missing dependencies** — Cargo runs with `--locked --offline`. Ensure the lockfile is current and Cargo is available at `~/.cargo/bin/cargo`. Run `cargo fetch --locked` in the trusted project with network access to populate the cache.
-- **Read-only files** — Analysis disables check-on-save, build scripts and procedural macros in read-only sessions. Build scripts and macros can execute project code in editable sessions. The editor blocks edits to read-only files and external dependencies.
-
-Cargo build output goes to `~/.cache/orca-rust-language`. On macOS the analysis sandbox blocks writes to the workspace. SSH, WSL, nested Cargo roots, run/debug controls and refactorings that create, move or delete files are outside the supported setup.
-
-The patch includes code from [Orca](host-patch/LICENSE.orca). The plugin bundles [vscode-jsonrpc](plugin/licenses/vscode-jsonrpc.txt) with its [third-party notices](plugin/licenses/vscode-jsonrpc-thirdpartynotices.txt). Install rust-analyzer separately.
+The [Rust TextMate grammar](https://github.com/dustypomerleau/rust-syntax/tree/24e041c9b0bd625bb5704550f09fc9c1c5830efa) is by Dustin Pomerleau. Bundled dependency notices are in [plugin/licenses](plugin/licenses).

@@ -1,1 +1,3 @@
-*.patch text eol=lf whitespace=-blank-at-eol
+plugin/runtime/*.js linguist-generated=true
+plugin/runtime/*.mjs linguist-generated=true whitespace=-blank-at-eol
+plugin/syntaxes/*.tmLanguage.json linguist-vendored=true

@@ -1,6 +1,8 @@
+import { registerEditor } from './editor-worker.mjs'
 import { commandId, rustProvider } from './language-provider.mjs'
 import { RustService } from './rust-service.mjs'
 
+let disposeEditor
 let settingsSubscription
 let ready
 
@@ -58,11 +60,13 @@ export default function activate(orca) {
     }
     return query(input, context)
   })
-  orca.panels.handle('rust.status', () => ({ available: true, hostBridge: commandId, legacyBridge: 'rust.language.query', edits: 'editor-managed', version: '0.3.0' }))
+  disposeEditor = registerEditor(orca, () => ready, status)
+  orca.panels.handle('rust.status', () => ({ available: true, hostBridge: commandId, legacyBridge: 'rust.language.query', edits: 'editor-managed', version: '0.4.0' }))
   void status('Rust · 待查询')
 }
 
 export async function deactivate() {
+  disposeEditor?.()
   settingsSubscription?.dispose()
   await (await ready)?.dispose()
 }

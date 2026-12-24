@@ -5,9 +5,19 @@
   "scripts": {
     "package": "npm run build && node scripts/package.mjs",
     "test": "node --test tests/*.test.mjs",
-    "build": "node scripts/build.mjs && node --input-type=module -e \"await import('./plugin/dist/worker.mjs')\""
+    "build": "node scripts/build.mjs && node --input-type=module -e \"await import('./plugin/runtime/worker.mjs')\""
   },
   "devDependencies": {
+    "@codemirror/autocomplete": "6.20.4",
+    "@codemirror/commands": "6.11.2",
+    "@codemirror/lang-rust": "6.0.2",
+    "@codemirror/language": "6.13.1",
+    "@codemirror/lint": "6.9.8",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/theme-one-dark": "6.1.3",
+    "@codemirror/view": "6.44.4",
+    "@lezer/highlight": "1.2.5",
+    "codemirror": "6.0.2",
     "esbuild": "0.28.2",
     "vscode-jsonrpc": "8.2.1"
   }

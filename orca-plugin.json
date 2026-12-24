@@ -1,15 +1,15 @@
 {
   "manifestVersion": 2,
   "id": "rust-language",
-  "name": "Rust Language",
-  "version": "0.3.0",
-  "description": "Rust completion, diagnostics, navigation and refactoring with rust-analyzer. Requires a host with the language provider bridge.",
+  "name": "Rust Syntax",
+  "version": "0.4.0",
+  "description": "Rust highlighting in Source and a Rust editor with live rust-analyzer errors, warnings, completion and hover on Orca Desktop.",
   "engines": {
-    "orca": ">=1.4.300"
+    "orca": ">=1.4.320"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
-  "main": "dist/worker.mjs",
+  "main": "plugin/runtime/worker.mjs",
   "contributes": {
     "commands": [
       {
@@ -64,6 +64,31 @@
         "text": "Rust · 待查询",
         "icon": "code",
         "command": "rust.language.restart"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "rust-editor",
+        "title": "Rust",
+        "extensions": [
+          ".rs"
+        ],
+        "entry": "plugin/runtime/editor.html",
+        "priority": "default",
+        "contentKind": "text",
+        "frame": "isolated"
+      }
+    ],
+    "syntaxes": [
+      {
+        "id": "rust",
+        "title": "Rust",
+        "scopeName": "source.rust",
+        "extensions": [
+          ".rs"
+        ],
+        "path": "plugin/syntaxes/rust.tmLanguage.json",
+        "configuration": "plugin/syntaxes/configuration.json"
       }
     ]
   },

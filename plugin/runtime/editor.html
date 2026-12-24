@@ -1,0 +1,38 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Rust</title>
+  <style>
+    :root { color-scheme: light; --bg:#fff; --fg:#1e252c; --muted:#565f6b; --line:#e5e7eb; --accent:#116644; --error:#bd2433; --warn:#916000 }
+    :root.dark { color-scheme:dark; --bg:#20242b; --fg:#e6e9ef; --muted:#b5bdca; --line:#383e47; --accent:#79dbb0; --error:#ff8f90; --warn:#efbf57 }
+    body { margin:0; color:var(--fg); background:var(--bg); font:12px system-ui; display:flex; flex-direction:column; height:100vh }
+    main { flex:1; min-height:0 }
+    .cm-editor { height:100%; font-size:var(--size,14px) }
+    .cm-editor .cm-scroller { font-family:var(--font,ui-monospace,monospace); line-height:var(--height,1.55) }
+    .cm-editor.cm-focused { outline:none }
+    .cm-editor .cm-gutters { background:var(--bg); border:none; color:var(--muted) }
+    .cm-editor .cm-content { padding-block:9px }
+    .cm-tooltip { max-width:min(500px,80vw); overflow-wrap:anywhere }
+    .rust-doc { white-space:pre-wrap; padding:8px 12px; max-height:240px; overflow:auto }
+    footer { display:flex; align-items:center; padding:3px 10px; gap:8px; min-height:25px; border-top:1px solid var(--line); color:var(--muted) }
+    button,select { color:inherit; border:none; background:transparent; font:inherit; padding:3px 6px; border-radius:4px; cursor:pointer }
+    button:hover { background:#858c9d24 }
+    #state { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+    #issues { margin-left:auto; white-space:nowrap }
+    #errors { color:var(--error) }
+    #warnings { color:var(--warn) }
+    #choices { max-width:50%; border:1px solid var(--line) }
+    strong { color:var(--accent); font-weight:600 }
+  </style>
+  <script defer src="editor.js"></script>
+</head>
+<body>
+  <main></main>
+  <footer><strong>Rust</strong><span id="state" role="status">…</span>
+    <select id="choices" hidden></select>
+    <button id="retry" hidden>↻</button>
+    <button id="issues" hidden><span id="errors"></span>　<span id="warnings"></span></button>
+  </footer>
+</body>
+</html>
