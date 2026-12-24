@@ -61,7 +61,7 @@ export default function activate(orca) {
     return query(input, context)
   })
   disposeEditor = registerEditor(orca, () => ready, status)
-  orca.panels.handle('rust.status', () => ({ available: true, hostBridge: commandId, legacyBridge: 'rust.language.query', edits: 'editor-managed', version: '0.4.0' }))
+  orca.panels.handle('rust.status', () => ({ available: true, hostBridge: commandId, legacyBridge: 'rust.language.query', edits: 'editor-managed', version: '0.4.1' }))
   void status('Rust · 待查询')
 }
 

@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "rust-language",
   "name": "Rust Syntax",
-  "version": "0.4.0",
-  "description": "Rust highlighting in Source and a Rust editor with live rust-analyzer errors, warnings, completion and hover on Orca Desktop.",
+  "version": "0.4.1",
+  "description": "Rust highlighting in Source and a Rust editor with live rust-analyzer errors, warnings, completion, hover and go to definition on Orca Desktop.",
   "engines": {
     "orca": ">=1.4.320"
   },
@@ -95,6 +95,9 @@
   "capabilities": [
     {
       "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
     },
     {
       "kind": "settings:own"

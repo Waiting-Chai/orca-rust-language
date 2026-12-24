@@ -103,3 +103,91 @@ test('automatic line height keeps rows visible', async () => {
   assert.equal(lineHeight?.(22), '22px')
   assert.equal(lineHeight?.(1.5), '1.5')
 })
+
+test('go to definition uses the live Rust draft and the identifier selection range', { timeout: 60000 }, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'rust-navigation-'))
+  const text = 'fn main() {}\n'
+  const file = path.join(root, 'src/main.rs')
+  const editor = new Map()
+  const opened = []
+  const workspace = { id: 'work', path: root, hostId: 'local' }
+  await mkdir(path.dirname(file))
+  await writeFile(path.join(root, 'Cargo.toml'), '[package]\nname="jump"\nversion="0.1.0"\nedition="2021"\n')
+  await writeFile(path.join(root, 'Cargo.lock'), 'version = 4\n\n[[package]]\nname="jump"\nversion="0.1.0"\n')
+  await writeFile(file, text)
+  const moduleText = '// here\npub fn calculate() {}\n'
+  await writeFile(path.join(root, 'src/engine.rs'), moduleText)
+  activate({
+    commands: { register() {} }, panels: { handle: (id, fn) => editor.set(id, fn), post() {} },
+    host: { call: async (name, params) => {
+      if (name === 'workspace.list') return { workspaces: [workspace] }
+      if (name === 'workspace.readContext') return { workspaceId: workspace.id }
+      if (name === 'editor.open') { opened.push(params); return { opened: true } }
+      return {}
+    } },
+    settings: { get: async () => undefined, onDidChange: () => ({ dispose() {} }) }, log() {}
+  })
+  t.after(async () => { await deactivate(); await rm(root, { recursive: true, force: true }) })
+  const request = (method, args) => editor.get('rust.editor')({ method, ...args })
+  const { id } = await request('open', { text, readOnly: false })
+  const draft = 'mod engine;\nfn example() {}\nfn main() { example(); engine::calculate(); }\n'
+  await request('sync', { id, revision: 1, text: draft })
+  const jump = async character => {
+    for (let i = 0; i < 100; i++) {
+      const result = await request('definition', { id, revision: 1, position: { line: 2, character } })
+      if (!result.pending) return result
+      await wait(150)
+    }
+    assert.fail('indexing timed out')
+  }
+  const local = await jump(14)
+  assert.deepEqual(local.range, { start: { line: 1, character: 3 }, end: { line: 1, character: 10 } })
+  assert.deepEqual(opened, [])
+  assert.equal(await readFile(file, 'utf8'), text)
+  assert.deepEqual(await request('definition', { id, revision: 0, position: { line: 2, character: 34 } }), { stale: true })
+  assert.deepEqual(opened, [])
+  const remote = await jump(34)
+  assert.deepEqual(remote, { opened: true })
+  assert.deepEqual(opened, [{ workspaceId: 'work', path: 'src/engine.rs' }])
+  assert.deepEqual(await request('navigation', { id, revision: 1 }), {})
+  const target = await request('open', { text: moduleText, readOnly: false })
+  const nav = await request('navigation', { id: target.id, revision: 0 })
+  assert.deepEqual(nav.range, { start: { line: 1, character: 7 }, end: { line: 1, character: 16 } })
+  assert.deepEqual(await request('navigation', { id: target.id, revision: 0 }), {})
+  await jump(34)
+  assert.deepEqual(await request('navigation', { id: target.id, revision: 0 }), nav)
+  assert.equal(await readFile(file, 'utf8'), text)
+})
+
+test('definition links cannot open files outside the local workspace', async t => {
+  const { registerEditor } = await import('../plugin/src/editor-worker.mjs')
+  const { pathToFileURL } = await import('node:url')
+  const parent = await mkdtemp(path.join(tmpdir(), 'rust-boundary-'))
+  const root = path.join(parent, 'project')
+  const text = 'fn main() {}'
+  await mkdir(root)
+  await writeFile(path.join(root, 'Cargo.toml'), '')
+  await writeFile(path.join(root, 'main.rs'), text)
+  await writeFile(path.join(parent, 'external.rs'), 'pub fn outside() {}')
+  await symlink(path.join(parent, 'external.rs'), path.join(root, 'link.rs'))
+  let request, location
+  const dispose = registerEditor({
+    panels: { handle: (_, fn) => { request = fn } },
+    host: { call: async method => {
+      if (method === 'workspace.readContext') return { workspaceId: 'local' }
+      if (method === 'workspace.list') return { workspaces: [{ id: 'local', path: root, hostId: 'local' }] }
+      assert.fail('Unexpected host call ' + method)
+    } }
+  }, async () => ({ query: async () => location }))
+  t.after(async () => { dispose(); await rm(parent, { recursive: true, force: true }) })
+  const { id } = await request({ method: 'open', text })
+  const range = { start: { line: 0, character: 3 }, end: { line: 0, character: 7 } }
+  const jump = () => request({ method: 'definition', id, revision: 0, position: range.start })
+  assert.deepEqual(await jump(), { missing: true })
+  location = { uri: pathToFileURL(path.join(root, 'main.rs')).href, range }
+  assert.deepEqual(await jump(), { range })
+  for (const name of ['../external.rs', 'link.rs', 'Cargo.toml']) {
+    location = [{ targetUri: pathToFileURL(path.join(root, name)).href, targetSelectionRange: range }]
+    assert.deepEqual(await jump(), { external: true })
+  }
+})

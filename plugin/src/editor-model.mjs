@@ -16,13 +16,18 @@ export async function sendSnapshot(request, payload) {
   return request({ ...header, upload })
 }
 
-export function diagnostic(doc, item) {
+export function offsets(doc, range) {
   const offset = pos => {
     const line = doc.line(Math.max(1, Math.min(doc.lines, pos.line + 1)))
     return Math.min(line.to, line.from + Math.max(0, pos.character))
   }
-  const from = offset(item.range.start)
-  const to = Math.max(from, offset(item.range.end))
+  const from = offset(range.start)
+  const to = Math.max(from, offset(range.end))
+  return { from, to }
+}
+
+export function diagnostic(doc, item) {
+  const { from, to } = offsets(doc, item.range)
   const severity = ['info', 'error', 'warning', 'info', 'hint'][item.severity] ?? 'info'
   return { from, to, severity, source: [item.source, item.code].filter(Boolean).join(' · '), message: item.message }
 }

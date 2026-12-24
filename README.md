@@ -21,7 +21,8 @@ Review the plugin and run the approval command printed by Orca if you trust it. 
 
 1. Open a local Cargo project in Orca. Save any existing draft and reopen `src/main.rs`. Choose **Rust** in the tab's view switcher if **Source** is showing.
 2. In a scratch project, try the example below. Hover over a squiggle or click the counts in the editor footer. Completion is available with **Ctrl+Space**.
-3. Save to run the configured compiler check. Replace `"hello"` with `42` and prefix `unused_value` with an underscore to clear both issues.
+3. In the **Rust** view, hold **⌘** on macOS or **Ctrl** on other platforms and click the `example()` call. You can also place the cursor on the name and press **F12**. The editor selects the definition, including across matched `.rs` files in the same local workspace. Definitions outside the workspace, including most third-party dependencies, stay closed.
+4. Save to run the configured compiler check. Replace `"hello"` with `42` and prefix `unused_value` with an underscore to clear both issues.
 
 ```rust
 fn example() {
@@ -40,7 +41,7 @@ fn main() {
 - The Rust editor adds live diagnostics, hover and basic completion. Orca manages the file buffer and saving. The Source view only receives highlighting. The plugin does not inject markers into Monaco.
 - Orca provides document text without a path. The worker matches the initial text against local Rust files in the focused workspace. Choose the correct path if several match. If a draft cannot be matched, save and retry. Hidden directories, symlinks, target, vendor and node_modules are skipped. Analysis is limited to 4 MiB per file and discovery to 100,000 directory entries.
 - Analysis requires a local Cargo project. Cargo uses locked, offline mode and a separate target directory. Missing dependencies or a missing or stale Cargo.lock can limit checks. Prepare the project using its usual Cargo workflow first. The Rust view requires isolated frames on desktop.
-- The approved Node worker runs with your user privileges. It requests workspace read access and its own settings. Only use it with trusted projects. Build scripts and procedural macros may execute project code. Plugin settings control both, save checks and the rust-analyzer executable. Read-only documents disable those checks, build scripts and macros.
+- The approved Node worker runs with your user privileges. It requests workspace read access and its own settings. Orca also requires `workspace:write` for `editor.open`. The plugin uses this permission only to open a definition in another tab. Jumping does not save your draft. Only use it with trusted projects. Build scripts and procedural macros may execute project code. Plugin settings control both, save checks and the rust-analyzer executable. Read-only documents disable those checks, build scripts and macros.
 
 ## Verify a checkout
 

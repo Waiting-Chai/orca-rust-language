@@ -1,3 +1,4 @@
+import { navigation, reveal } from './navigation.mjs'
 import { basicSetup } from 'codemirror'
 import { EditorView, hoverTooltip, keymap } from '@codemirror/view'
 import { Compartment, EditorState, Transaction } from '@codemirror/state'
@@ -61,11 +62,51 @@ async function start() {
       return { dom }
     } }
   })
+  let jumpSerial = 0, noticeUntil = 0
+  let boundFile
+  async function followJump() {
+    if (!id || document.hidden) return
+    const target = id, version = revision
+    const result = await request({ method: 'navigation', id, revision }).catch(() => null)
+    if (result?.range && target === id && version === revision) reveal(view, result.range)
+  }
+  function notice(text) {
+    noticeUntil = Date.now() + 3000
+    show(text)
+  }
+  async function jump(pos) {
+    const serial = ++jumpSerial
+    const source = view.state.doc
+    const version = revision
+    if (!id) return notice(say('等待文件匹配，请稍后重试', 'Waiting for file match. Try again shortly.'))
+    const origin = id
+    const active = () => serial === jumpSerial && source === view.state.doc && id === origin
+    try {
+      if (version !== synced) {
+        const sync = await sendSnapshot(request, { method: 'sync', id, revision: version, text: source.toString() })
+        if (!active() || sync.stale || !sync.synced) return
+        synced = version
+      }
+      const target = position(source, pos)
+      for (let attempt = 0; attempt < 30 && active(); attempt++) {
+        const result = await request({ id, method: 'definition', revision: version, position: target })
+        if (!active() || result.stale || result.opened) return
+        if (result.range) { reveal(view, result.range); return }
+        if (result.external) return notice(say('定义位于工作区之外', 'Definition outside this workspace'))
+        if (!result.pending) return notice(say('未找到定义', 'No definition found'))
+        notice(say('正在索引…', 'Indexing…'))
+        await new Promise(resolve => setTimeout(resolve, 250))
+      }
+      if (active()) notice(say('索引尚未完成，请稍后重试', 'Still indexing. Try again shortly.'))
+    } catch {
+      if (active()) notice(say('跳转失败，请检查语言服务', 'Cannot open definition. Check the language server.'))
+    }
+  }
   const view = new EditorView({
     parent: document.querySelector('main'),
     doc: initial.replace(/\r\n/g, '\n'),
     extensions: [
-      basicSetup, rust(), lintGutter(), hover, keymap.of([indentWithTab]),
+      navigation(jump), basicSetup, rust(), lintGutter(), hover, keymap.of([indentWithTab]),
       indentUnit.of('    '), EditorState.tabSize.of(4), autocompletion({ override: [complete], activateOnTypingDelay: 380 }),
       theme.of(document.documentElement.classList.contains('dark') ? oneDark : []), wrap.of([]),
       EditorState.readOnly.of(session.readOnly), EditorView.editable.of(!session.readOnly),
@@ -89,6 +130,9 @@ async function start() {
   }
   orca.host.call('editor.readTypography').then(applyTypography).catch(() => {})
   orca.on('editor.typography.changed', applyTypography)
+  orca.plugin.on('rust.navigate', ({ file }) => {
+    if (file === boundFile) void followJump()
+  })
   session.onReplace(text => {
     baseline = text
     replacing = true
@@ -130,7 +174,7 @@ async function start() {
       const result = await request({ method: 'poll', id, revision: version })
       if (version === revision && !result.stale) {
         paint(result.items)
-        show(label)
+        if (Date.now() >= noticeUntil) show(label)
       }
       schedule(version !== revision ? 100 : Date.now() - lastChange < 8000 ? 420 : 2200)
     } catch (error) {
@@ -169,6 +213,8 @@ async function start() {
         return show(reason[result.state], true)
       }
       id = result.id
+      boundFile = result.file
+      void followJump()
       label = result.file + (result.noLock ? say(' · 缺少 Cargo.lock，保存检查可能受限', ' · Missing Cargo.lock, checks may be limited') : '')
       synced = -1
       schedule(0)
@@ -194,7 +240,10 @@ async function start() {
     if (id && hiddenAt && Date.now() - hiddenAt > 110000) {
       id = undefined
       void bind()
-    } else schedule(0)
+    } else {
+      void followJump()
+      schedule(0)
+    }
     hiddenAt = 0
   })
   window.addEventListener('pagehide', () => {

@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { readdir, lstat, readFile, realpath } from 'node:fs/promises'
 import path from 'node:path'
@@ -55,6 +56,7 @@ async function cargoDirectory(root, file) {
 export function registerEditor(orca, service, status) {
   const documents = new Map()
   const uploads = new Map()
+  let pendingJump
   async function close(id) {
     const doc = documents.get(id)
     if (!doc) return
@@ -86,7 +88,7 @@ export function registerEditor(orca, service, status) {
     const id = randomUUID()
     const args = { workspaceId: workspace.id, workspaceRoot, filePath, windowId: 'stock-editor',
       readOnly: readOnly !== false, text }
-    const doc = { id, args, revision: 0, saved: null }
+    const doc = { id, root, args, revision: 0, saved: null }
     documents.set(id, doc)
     touch(doc)
     const noLock = !await lstat(path.join(workspaceRoot, 'Cargo.lock')).catch(() => null)
@@ -126,6 +128,14 @@ export function registerEditor(orca, service, status) {
     }
     if (doc.revision !== revision) return { stale: true }
     const args = { ...doc.args }
+    if (method === 'navigation') {
+      if (pendingJump?.workspaceId !== args.workspaceId || pendingJump.file !== args.filePath) return {}
+      const { range, expires } = pendingJump
+      pendingJump = undefined
+      return Date.now() < expires ? { range } : {}
+    }
+    if (method === 'definition') doc.jump = Symbol()
+    const jump = doc.jump
     const current = await service()
     if (method === 'sync') return { synced: true }
     if (method === 'poll') {
@@ -141,9 +151,30 @@ export function registerEditor(orca, service, status) {
       return { items: result.items.slice(0, 400).map(({ severity, code, message, range, source }) =>
         ({ severity: severity ?? 3, code: code ?? '', message: message.slice(0, 500), range, source: source ?? 'rust-analyzer' })) }
     }
-    if (method !== 'hover' && method !== 'completion') throw new Error('Unknown editor request')
+    if (!['hover', 'completion', 'definition'].includes(method)) throw new Error('Unknown editor request')
     const result = await current.query({ ...args, method, position: input.position }, signal)
     if (result?.pending) return { pending: true }
+    if (method === 'definition') {
+      const stale = () => signal?.aborted || documents.get(id) !== doc || doc.revision !== revision || jump !== doc.jump
+      if (stale()) return { stale: true }
+      const location = Array.isArray(result) ? result[0] : result
+      const uri = location?.targetUri ?? location?.uri
+      const range = location?.targetSelectionRange ?? location?.range ?? location?.targetRange
+      if (!uri?.startsWith('file:') || !range) return { missing: true }
+      const file = await realpath(fileURLToPath(uri))
+      if (file === args.filePath) return { range }
+      if (!inside(doc.root, file) || !file.endsWith('.rs') || !(await lstat(file)).isFile()) return { external: true }
+      const relative = path.relative(doc.root, file).split(path.sep).join('/')
+      if (relative.includes('\\')) return { external: true }
+      if (stale()) return { stale: true }
+      const { workspaceId } = args
+      await orca.host.call('editor.open', { workspaceId, path: relative })
+      // Orca opens a tab without a cursor position. New frames claim the range
+      // on bind, existing ones get a notification after the tab becomes active.
+      pendingJump = { workspaceId, file, range, expires: Date.now() + 15000 }
+      orca.panels.post('rust.navigate', { file: path.relative(doc.root, file) })
+      return { opened: true }
+    }
     if (method === 'hover') return { contents: result?.contents ?? null }
     return { items: (result.items ?? result).slice(0, 150).map(({ label, detail, insertText, insertTextFormat, textEdit }) =>
       ({ label, detail: detail?.slice(0, 250) ?? '', insertText: textEdit?.newText ?? insertText ?? label, insertTextFormat: insertTextFormat ?? 1 })) }

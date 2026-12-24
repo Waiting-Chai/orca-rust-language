@@ -246,7 +246,7 @@ export class RustService {
           rename: { prepareSupport: true }, codeAction: { dataSupport: true, resolveSupport: { properties: ['edit'] }, codeActionLiteralSupport: { codeActionKind: { valueSet: ['quickfix', 'refactor', 'refactor.extract', 'refactor.inline', 'refactor.rewrite', 'source', 'source.organizeImports'] } } },
           documentSymbol: { hierarchicalDocumentSymbolSupport: true }, foldingRange: { lineFoldingOnly: true }, inlayHint: {},
           semanticTokens: { requests: { full: true }, tokenTypes: ['namespace', 'type', 'class', 'enum', 'interface', 'struct', 'typeParameter', 'parameter', 'variable', 'property', 'enumMember', 'event', 'function', 'method', 'macro', 'keyword', 'modifier', 'comment', 'string', 'number', 'regexp', 'operator', 'decorator'], tokenModifiers: ['declaration', 'definition', 'readonly', 'static', 'deprecated', 'abstract', 'async', 'modification', 'documentation', 'defaultLibrary'], formats: ['relative'], multilineTokenSupport: true } } },
-        initializationOptions: config, clientInfo: { name: 'Orca Rust Language', version: '0.4.0' }
+        initializationOptions: config, clientInfo: { name: 'Orca Rust Language', version: '0.4.1' }
       }), 30000, () => child.kill())
       session.capabilities = initialized.capabilities
       await connection.sendNotification('initialized', {})
